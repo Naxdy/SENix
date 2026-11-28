@@ -315,7 +315,10 @@ let
       chmod -R u+w .
 
       # The rules for the artifact itself (see `targeted/system/init.nix`) use
-      # a dummy store path; resolve it to this build's output path.
+      # a dummy store path; resolve it to this build's output path. The
+      # artifact is an input to its own build through the module sources, so
+      # its output path cannot be spelled at evaluation time — only the
+      # `specialisation` targets' artifacts can (they are built separately).
       for f in $(grep -rl '00000000000000000000000000000000-senix-policy' policy/modules); do
         substituteInPlace "$f" \
           --replace-fail '/nix/store/00000000000000000000000000000000-senix-policy' "$out"

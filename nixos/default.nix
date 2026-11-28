@@ -774,9 +774,17 @@ in
 
             if [ $skipSELinuxActivation -eq 0 ]; then
               ${lib.getExe' pkgs.policycoreutils "load_policy"}
-              # The copies carry the store labels; relabel them for `/etc`.
+              # The `/etc/selinux/targeted` symlink itself is a rootfs link;
+              # `setfiles` does not follow it, so label the artifact it resolves
+              # to as well. The artifact this switch activates is labeled by its
+              # own file contexts (`@policy@`, see `targeted/system/init.nix`)
+              # and must not depend on the boot pass for it: an artifact of an
+              # older generation, or one switched into without having been
+              # labeled at boot, would otherwise stay `etc_t`, whose blanket
+              # rule lacks the `map` grant the compiled contexts need.
               ${lib.getExe' pkgs.policycoreutils "setfiles"} -F \
-                /etc/selinux/targeted/contexts/files/file_contexts /etc/selinux/targeted
+                /etc/selinux/targeted/contexts/files/file_contexts /etc/selinux/targeted \
+                "$policy/etc/selinux/targeted"
 
               echo "$policy" >/var/lib/selinux/activate-check
             fi

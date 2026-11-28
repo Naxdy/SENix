@@ -25,9 +25,9 @@
         # by the `usr_t` catch-all `corecommands` glob, but it is really a
         # SELinux config; label it `selinux_config_t` so `setfiles`/`restorecon`
         # (which can read that type) can relabel it without a special grant.
-        selinux_config = [
-          config.environment.etc."selinux/config".source
-        ];
+        selinux_config =
+          lib.optional config.security.selinux.enable
+            config.environment.etc."selinux/config".source;
       };
       rules = {
         #

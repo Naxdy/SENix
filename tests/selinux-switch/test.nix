@@ -6,7 +6,7 @@
   testers,
 }:
 testers.runNixOSTest (
-  { config, ... }:
+  { config, lib, ... }:
   let
     # A trivial static store binary. The `switch_learn` module labels it
     # `switch_learn_exec_t`, so we can observe whether dropping the module in a
@@ -101,6 +101,8 @@ testers.runNixOSTest (
         ];
         boot.kernelPackages = pkgs.linuxPackages_testing;
 
+        # AVC-heavy test: the console log is rate-limited, withhold nothing.
+        boot.kernel.sysctl."kernel.printk_ratelimit" = 0;
         security.selinux = {
           enable = true;
           mode = "enforcing";
@@ -121,6 +123,11 @@ testers.runNixOSTest (
           # into the target is observable even if the policy side is broken.
           environment.etc."senix-switch-target".text = "switched\n";
         };
+
+        # A target that turns SELinux off. Its artifact is still built (the
+        # policy does, unconditionally), but it can never be the active policy
+        # there, so the booted file contexts must not name it.
+        specialisation.noSelinux.configuration.security.selinux.enable = lib.mkForce false;
       };
 
     testScript =
@@ -135,6 +142,18 @@ testers.runNixOSTest (
         machine.succeed(
             "getfattr -n security.selinux --only-values $(readlink -f /etc/systemd/system/multi-user.target)"
             + " | grep -q systemd_unit_t"
+        )
+
+        # `nsncd` (an `nsswitch_domain` member) resolves through
+        # `systemd-userdbd`'s varlink socket. The socket is created in the
+        # initrd, before any policy runs, and must end up at the type the
+        # reference policy and Fedora assign to it: `nsswitch_domain` is granted
+        # `read`/connect on `systemd_userdbd_runtime_t` there
+        # (`systemd_stream_connect_userdb()`,
+        # `systemd_read_userdbd_runtime_sock_files()`).
+        machine.succeed(
+            "getfattr -h -n security.selinux --only-values /run/systemd/userdb/io.systemd.DynamicUser"
+            + " | grep -q systemd_userdbd_runtime_t"
         )
 
         # `systemd-logind` owns its varlink socket and must be able to mark it
@@ -200,6 +219,29 @@ testers.runNixOSTest (
         machine.succeed(
             "lbl=$(getfattr -n security.selinux --only-values ${switchLearnApp}/bin/switch-learn 2>/dev/null | tr -d '\\0'); "
             "if echo \"$lbl\" | grep -q switch_learn_exec_t; then echo \"STALE: $lbl\"; exit 1; fi"
+        )
+
+        # The incoming system's compiled file contexts are `mmap`ed by
+        # `setfiles` and `systemd-tmpfiles` (libselinux), and only
+        # `file_context_t` carries the reference policy's `map` grants for
+        # them. No file context of the running policy names the target's
+        # output path, so the label has to come from the `specialisation`
+        # artifact rules the booted policy carries (see
+        # `targeted/system/init.nix`) instead of the blanket
+        # `/nix/store/[^/]+/etc(/.*)?` → `etc_t` rule.
+        machine.succeed(
+            "getfattr -n security.selinux --only-values"
+            + " $(readlink -f /etc/selinux/targeted/contexts/files/file_contexts.bin)"
+            + " | grep -q file_context_t"
+        )
+
+        # The `specialisation` that disables SELinux is filtered out of the
+        # artifact rules, so its copy keeps the blanket `etc_t` label.
+        machine.succeed(
+            "getfattr -n security.selinux --only-values"
+            + " ${config.nodes.machine.specialisation.noSelinux.configuration.security.selinux.build.policy}"
+            + "/etc/selinux/targeted/contexts/files/file_contexts.bin"
+            + " | grep -q etc_t"
         )
       '';
   }
