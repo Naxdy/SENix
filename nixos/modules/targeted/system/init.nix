@@ -227,8 +227,11 @@ in
       files_read_etc_symlinks(systemd_update_done_t);
       files_watch_etc_files(restorecond_t);
 
-      # `systemd-logind` creates its runtime sockets under `/run/systemd`
-      # (`init_runtime_t` for everything without a more specific file context).
+      # `systemd-logind` creates its own varlink socket (`io.systemd.Login`)
+      # under `/run/systemd`, for which `targeted/system/systemd.nix` carries
+      # the file context and the file transition. A socket created before that
+      # policy took effect (e.g. on an earlier boot) stays `init_runtime_t`, so
+      # keep `create` for the transition window.
       allow systemd_logind_t init_runtime_t:sock_file create;
     '';
     fileContext = {

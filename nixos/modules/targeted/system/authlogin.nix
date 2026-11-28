@@ -26,5 +26,7 @@
     # is the observed init_t → chkpwd_t transition's minimum; `nnp_transition`
     # is not needed because this exec is not under `no_new_privs`.
     init_nosuid_domain(chkpwd_t)
+
+    systemd_read_userdbd_runtime_sock_files(nsswitch_domain)
   '';
 }

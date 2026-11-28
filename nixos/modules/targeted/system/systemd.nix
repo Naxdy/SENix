@@ -14,6 +14,24 @@
   # Based on the refpolicy's policy/modules/system/systemd.fc
   config.security.selinux.modules = {
     systemd = {
+      # Ported from Fedora
+      interface.exports."systemd_read_userdbd_runtime_sock_files" = {
+        summary = "Read named sockets in userdbd runtime directory.";
+        params = {
+          "\$1" = {
+            name = "domain";
+            description = "Domain allowed access.";
+          };
+        };
+        gen_require = ''
+          type systemd_userdbd_runtime_t;
+        '';
+        content = ''
+          init_search_runtime(''$1)
+          read_sock_files_pattern(''$1,systemd_userdbd_runtime_t,systemd_userdbd_runtime_t)
+        '';
+      };
+
       fileContext = {
         storePaths = {
           systemd =
@@ -179,6 +197,15 @@
           "@systemd@/share/factory(/.*)?" = "gen_context(system_u:object_r:systemd_factory_conf_t,s0)";
 
           "/run/user/%{USERID}/systemd/units(/.*)?" = "gen_context(system_u:object_r:systemd_user_unit_t,s0)";
+
+          # `systemd-logind`'s varlink socket. The reference policy's
+          # `systemd_stream_connect_logind()` interface expects clients to
+          # connect to this path as `systemd_logind_runtime_t`, but its file
+          # contexts only cover the `shutdown` and `users` children, so without
+          # this rule the socket falls to the generic `/run/systemd(/.*)?` →
+          # `init_runtime_t`. Fedora labels it `systemd_logind_var_run_t` (the
+          # alias of this type) for the same reason.
+          "/run/systemd/io.systemd.Login" = "-s gen_context(system_u:object_r:systemd_logind_runtime_t,s0)";
         };
       };
     };
@@ -186,5 +213,11 @@
 
   config.security.selinux.modules.systemd.typeEnforcement = lib.mkAfter ''
     auth_use_nsswitch(systemd_user_runtime_dir_t)
+
+    gen_require(`
+      type systemd_logind_t, systemd_logind_runtime_t;
+    ')
+    manage_sock_files_pattern(systemd_logind_t, systemd_logind_runtime_t, systemd_logind_runtime_t)
+    init_runtime_filetrans(systemd_logind_t, systemd_logind_runtime_t, sock_file, "io.systemd.Login")
   '';
 }

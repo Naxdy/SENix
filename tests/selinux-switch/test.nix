@@ -137,6 +137,14 @@ testers.runNixOSTest (
             + " | grep -q systemd_unit_t"
         )
 
+        # `systemd-logind` owns its varlink socket and must be able to mark it
+        # (`getxattr`/`setxattr` of a `user.varlink` xattr); the generic
+        # `/run/systemd(/.*)?` rule would label it `init_runtime_t` instead.
+        machine.succeed(
+            "getfattr -n security.selinux --only-values /run/systemd/io.systemd.Login"
+            + " | grep -q systemd_logind_runtime_t"
+        )
+
         # With the module present at boot, the binary must carry its label.
         machine.succeed(
             "getfattr -n security.selinux --only-values ${switchLearnApp}/bin/switch-learn | grep -q switch_learn_exec_t"
