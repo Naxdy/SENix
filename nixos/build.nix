@@ -308,6 +308,9 @@ let
       # `chkcon`, used by the Reference Policy's `validate` target to check the
       # appconfig contexts against the linked policy.
       pkgs.libsepol.bin
+      # `fakeroot` is used only to silence `semodule`'s ownership warnings (see
+      # the `validate` stage below).
+      pkgs.fakeroot
     ];
 
     postPatch = ''
@@ -396,8 +399,17 @@ let
       [end]
       EOF
 
+      # libsemanage's `semanage_setfiles()` warns on every module it installs
+      # ("Could not set ownership of … to root") when it does not run as root
+      # and `fchown(2)` fails. A sandbox build is unprivileged and the store is
+      # immutable afterwards, so the ownership is irrelevant — but the noise
+      # reads like a defect. Running `semodule` under `fakeroot` makes
+      # `geteuid()` report root and `fchown` succeed, so libsemanage never
+      # reaches its warning branch. Faking rather than really chowning keeps
+      # the files owned by the build user, which the store expects anyway; the
+      # other `validate` tools neither check nor set ownership.
       make validate ''${makeFlags[@]} \
-        SEMODULE="${lib.getExe' pkgs.policycoreutils "semodule"} --noreload --config=$semanageConf --store-path=$storeRoot" \
+        SEMODULE="${lib.getExe pkgs.fakeroot} ${lib.getExe' pkgs.policycoreutils "semodule"} --noreload --config=$semanageConf --store-path=$storeRoot" \
         SETFILES=${lib.getExe' pkgs.policycoreutils "setfiles"} \
         CHKCON=${lib.getExe' pkgs.libsepol.bin "chkcon"} \
         PYTHON=${lib.getExe pythonBindings}
