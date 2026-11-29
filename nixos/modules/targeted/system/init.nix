@@ -154,7 +154,10 @@ in
         class service { start status };
         class process2 { execmem nosuid_transition };
         class capability2 { checkpoint_restore };
+        type root_t;
+        type bin_t;
         type kernel_t;
+        type tmpfs_t;
         type init_t;
         type initrc_t;
         type restorecond_t;
@@ -176,6 +179,12 @@ in
       allow kernel_t init_t:process2 nosuid_transition;
       allow init_t self:process dyntransition;
       allow kernel_t self:process setcurrent;
+
+      # Allows the directories created by activation scripts like
+      # `suid-sgid-wrappers` to have the correct labels.
+      filetrans_pattern(initrc_t, root_t, bin_t, dir, "bin")
+      filetrans_pattern(initrc_t, tmpfs_t, bin_t, lnk_file, "bin")
+      filetrans_pattern(initrc_t, tmpfs_t, bin_t, lnk_file, "bin-tmp")
 
       # PID1 starts each user's manager by execing `systemd --user` for
       # `user@.service`. The binary lives on the `nosuid,nodev` metafs store, so
