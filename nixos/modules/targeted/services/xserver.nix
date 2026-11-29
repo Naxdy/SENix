@@ -17,4 +17,38 @@
   # but carried outside the refpolicy module that owns `xdm_t`, and without
   # the tunable's opt-out.
   config.security.selinux.booleans.xserver_gnome_xdm = lib.mkDefault true;
+
+  # Neither the reference policy nor Fedora has a counterpart to
+  # `xserver_read_xdm_lib_files` for writing: its `xdm_var_lib_t` tree is the
+  # display manager's private home (/var/lib/<dm>), and only `xdm_t` itself
+  # manages it there (`manage_dirs_pattern`/`manage_files_pattern` in both
+  # `xserver.te` files). A display-manager greeter session therefore cannot
+  # create the XDG state/data tree (`$HOME/.local/...`) that its session
+  # services keep below that home: unlike a real user home, `xdg.fc`'s
+  # `HOME_DIR/\.local` rule does not match /var/lib/<dm>, so everything the
+  # session services create there stays `xdm_var_lib_t` and the `xdg_*`
+  # interfaces (`xdg_manage_data()`) do not reach it. This interface grants
+  # the same two patterns to such a domain.
+  config.security.selinux.modules.xserver.interface.exports."xserver_manage_xdm_lib_files" = {
+    summary = "Manage XDM var lib files.";
+    desc = ''
+      <p>
+        Allow the specified domain to create and manage files and directories
+        in the XDM var lib tree.
+      </p>
+    '';
+    params = {
+      "$1" = {
+        name = "domain";
+        description = "Domain allowed access.";
+      };
+    };
+    gen_require = ''
+      type xdm_var_lib_t;
+    '';
+    content = ''
+      manage_dirs_pattern($1, xdm_var_lib_t, xdm_var_lib_t)
+      manage_files_pattern($1, xdm_var_lib_t, xdm_var_lib_t)
+    '';
+  };
 }
