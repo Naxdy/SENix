@@ -2,6 +2,7 @@
   config.security.selinux.modules.wireplumber = {
     layer = "apps";
     typeEnforcement = lib.mkAfter ''
+      corecmd_list_bin(wireplumber_t)
       # /etc/selinux/config (libselinux initialisation).
       seutil_read_config(wireplumber_t)
       optional_policy(`
