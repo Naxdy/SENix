@@ -116,6 +116,27 @@
         '';
       };
 
+      interface.exports."systemd_role_template".content = lib.mkAfter ''
+        allow ''$1_systemd_t ''$1_systemd_tmpfiles_t:process2 nosuid_transition;
+
+        fs_getattr_nsfs_files(''$3);
+
+        userdom_rw_stream(''$1_systemd_t);
+
+        files_list_var_lib(''$1_systemd_tmpfiles_t);
+        xserver_read_xdm_lib_files(''$1_systemd_tmpfiles_t);
+
+        files_read_usr_files(''$1_systemd_tmpfiles_t);
+        fs_list_all(''$1_systemd_tmpfiles_t);
+        fs_getattr_tmpfs(''$1_systemd_tmpfiles_t);
+
+        gen_require(`
+          type systemd_user_runtime_t;
+        ')
+        allow ''$1_systemd_tmpfiles_t systemd_user_runtime_t:dir manage_dir_perms;
+        allow ''$1_systemd_tmpfiles_t systemd_user_runtime_t:lnk_file manage_lnk_file_perms;
+      '';
+
       fileContext = {
         storePaths = {
           systemd =

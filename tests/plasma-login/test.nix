@@ -99,7 +99,6 @@ testers.runNixOSTest {
       import datetime as dt
 
       start_all()
-
       # Everything here is Wayland, so there is no X server to probe: the
       # greeter and session are asserted through the QEMU framebuffer (OCR +
       # screenshot) and the session's Wayland socket / process tree. The KWin

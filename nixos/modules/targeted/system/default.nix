@@ -6,5 +6,6 @@
     ./logging.nix
     ./selinuxutil.nix
     ./systemd.nix
+    ./userdomain.nix
   ];
 }
