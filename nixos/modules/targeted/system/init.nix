@@ -51,38 +51,58 @@ in
       };
     };
     fileContext = {
-      storePaths = {
-        systemd = [
-          config.systemd.package
-          config.boot.initrd.systemd.package
-        ];
-        # `config.systemd.packages` entries are not always real packages: nixpkgs'
-        # `nix` is an `lndir` aggregate (`nix-everything`) that merges its
-        # components' trees into `$out` by symlink, so the unit files it
-        # contributes are symlinks into the `nix-cli` component, which is where
-        # the real files live. metafs labels per path, and systemd opens — and
-        # checks `{ status }` against (`tclass=service`) — that *resolved* file,
-        # so the component needs the label, not the aggregate.
-        packages = lib.unique (
-          let
-            unitsPackages = config.systemd.packages ++ config.boot.initrd.systemd.packages;
-          in
-          unitsPackages ++ lib.concatMap (p: lib.optionals (p ? nix-cli) [ p.nix-cli ]) unitsPackages
-        );
-        units = lib.unique (
-          (lib.filter lib.isDerivation (
-            lib.mapAttrsToList (_: value: value.unit) (
-              lib.filterAttrs (name: _: claims name) config.boot.initrd.systemd.units
+      storePaths =
+        let
+          units = lib.unique (
+            (lib.filter lib.isDerivation (
+              lib.mapAttrsToList (_: value: value.unit) (
+                lib.filterAttrs (name: _: claims name) config.boot.initrd.systemd.units
+              )
+            ))
+            ++ (lib.filter lib.isDerivation (
+              lib.mapAttrsToList (_: value: value.unit) (
+                lib.filterAttrs (name: _: claims name) config.systemd.units
+              )
+            ))
+          );
+        in
+        {
+          systemd = [
+            config.systemd.package
+            config.boot.initrd.systemd.package
+          ];
+          # `config.systemd.packages` entries are not always real packages: nixpkgs'
+          # `nix` is an `lndir` aggregate (`nix-everything`) that merges its
+          # components' trees into `$out` by symlink, so the unit files it
+          # contributes are symlinks into the `nix-cli` component, which is where
+          # the real files live. metafs labels per path, and systemd opens — and
+          # checks `{ status }` against (`tclass=service`) — that *resolved* file,
+          # so the component needs the label, not the aggregate.
+          packages = lib.unique (
+            let
+              unitsPackages = config.systemd.packages ++ config.boot.initrd.systemd.packages;
+            in
+            unitsPackages ++ lib.concatMap (p: lib.optionals (p ? nix-cli) [ p.nix-cli ]) unitsPackages
+          );
+          inherit units;
+          # Generated *user* units (`config.systemd.user.units`). `@units@` only
+          # covers the system and initrd maps, so these would otherwise fall
+          # through to the store's blanket `usr_t` and the user manager would need
+          # a broad `/nix/store` read for its own unit files. A unit derivation
+          # can appear in both maps (e.g. `dbus.service`), and two rules with
+          # different types on one path is a file context conflict `semodule`
+          # rejects, so whatever `units` already claims is dropped here — the user
+          # manager reads those through `systemd_unit_t`
+          # (`init_read_generic_units_files()` covers it).
+          userUnits = builtins.filter (u: !(builtins.elem u units)) (
+            lib.filter lib.isDerivation (
+              lib.mapAttrsToList (_: value: value.unit) (
+                lib.filterAttrs (name: _: claims name) config.systemd.user.units
+              )
             )
-          ))
-          ++ (lib.filter lib.isDerivation (
-            lib.mapAttrsToList (_: value: value.unit) (
-              lib.filterAttrs (name: _: claims name) config.systemd.units
-            )
-          ))
-        );
-        tmpfiles = config.systemd.tmpfiles.packages;
-      };
+          );
+          tmpfiles = config.systemd.tmpfiles.packages;
+        };
       rules = {
         #
         # /usr
@@ -110,6 +130,7 @@ in
         "@systemd@/libexec/dcc/stop-.*" = "--	gen_context(system_u:object_r:initrc_exec_t,s0)";
 
         "@units@(/.*)?" = "gen_context(system_u:object_r:systemd_unit_t,s0)";
+        "@userUnits@(/.*)?" = "gen_context(system_u:object_r:systemd_user_unit_t,s0)";
         "@packages@/lib/systemd/system(/.*)?" = "gen_context(system_u:object_r:systemd_unit_t,s0)";
 
         "@tmpfiles@/lib/tmpfiles\\.d(/.*)?" = "gen_context(system_u:object_r:systemd_tmpfiles_conf_t,s0)";

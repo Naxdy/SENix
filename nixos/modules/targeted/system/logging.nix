@@ -121,6 +121,7 @@
       allow syslogd_t systemd_unit_t:file read_file_perms;
       allow syslogd_t systemd_unit_t:lnk_file read_lnk_file_perms;
 
+      systemd_read_user_units_files(syslogd_t)
     '';
   };
 }

@@ -32,6 +32,90 @@
         '';
       };
 
+      # Ported from Fedora's `policy/modules/system/systemd.if`. Fedora covers
+      # every unit-file type with its `systemd_unit_file_type` attribute (via
+      # `systemd_unit_file()`); the reference policy's `init_unit_file()` marks
+      # the same set with the `systemdunit` attribute, which `systemd_unit_t`
+      # (here: system, initrd and user unit files) belongs to.
+      interface.exports."systemd_create_unit_dirs" = {
+        summary = "Allow the specified domain to create systemd unit dirs.";
+        params = {
+          "\$1" = {
+            name = "domain";
+            description = "Domain allowed access.";
+          };
+        };
+        gen_require = ''
+          attribute systemdunit;
+        '';
+        content = ''
+          files_search_var_lib(''$1)
+          allow ''$1 systemdunit:dir create;
+        '';
+      };
+
+      # Ported from Fedora's `policy/modules/system/systemd.if`. Fedora's
+      # template also declares `$1_t`/`$1_exec_t` and installs
+      # `init_daemon_domain()`/`init_nnp_daemon_domain()`; the domains this is
+      # used on here are already declared by the reference policy (its
+      # `systemd_role_template`, or the generated `.te` for the daemons), so the
+      # port carries the grant part only, to feed the existing domain.
+      #
+      # The `init_stream_connect()` is not part of the Fedora template itself
+      # but of their `systemd_systemctl_common()` (next door in the same file):
+      # a user manager is also a client of PID1's varlink services
+      # (`/run/systemd/oom/io.systemd.ManagedOOM` for pressure watching,
+      # labelled `init_t` by its creator), so the port folds the grant in.
+      interface.exports."systemd_domain_template" = {
+        summary = "Grant the base access a systemd client domain needs.";
+        desc = ''
+          <p>
+            Reads system state, resolves through nsswitch, queries the SELinux
+            enforcing mode and connects to PID1's varlink sockets.
+          </p>
+        '';
+        params = {
+          "\$1" = {
+            name = "domain";
+            description = "Domain allowed access.";
+          };
+        };
+        content = ''
+          kernel_read_system_state(''$1)
+          auth_use_nsswitch(''$1)
+          selinux_get_enforce_mode(''$1)
+          init_stream_connect(''$1)
+        '';
+      };
+
+      # Ported from Fedora's `policy/modules/system/systemd.if`. Fedora keys the
+      # read on its `systemd_unit_file_type` attribute, so every unit type is
+      # covered. The reference policy only has per-type interfaces
+      # (`init_read_generic_units_files()` for `systemd_unit_t`,
+      # `systemd_read_user_units_files()` for `systemd_user_unit_t`) and misses
+      # the modules that type their units themselves (e.g. `restorecond_unit_t`
+      # for `/nix/store/<unit-restorecond.service>`), which are excluded from the
+      # automatic `systemdunit` labeling for exactly that reason. Porting the
+      # attribute-keyed interface keeps them readable.
+      interface.exports."systemd_read_unit_files" = {
+        summary = "Allow the specified domain to read all systemd unit files.";
+        params = {
+          "\$1" = {
+            name = "domain";
+            description = "Domain allowed access.";
+          };
+        };
+        gen_require = ''
+          attribute systemdunit;
+        '';
+        content = ''
+          files_search_var_lib(''$1)
+          allow ''$1 systemdunit:dir list_dir_perms;
+          allow ''$1 systemdunit:file read_file_perms;
+          allow ''$1 systemdunit:lnk_file read_lnk_file_perms;
+        '';
+      };
+
       fileContext = {
         storePaths = {
           systemd =
@@ -168,7 +252,10 @@
           "@systemd@/lib/systemd/system/user@\.service" =
             "--	gen_context(system_u:object_r:systemd_user_manager_unit_t,s0)";
 
-          "@units@/lib/systemd/user(/.*)?" = "gen_context(system_u:object_r:systemd_user_unit_t,s0)";
+          # User units shipped by packages: next to `lib/systemd/user`, some
+          # install them under `share/systemd/user` (dbus-broker). Without the
+          # type they fall through to the store's blanket `usr_t`.
+          "@units@/(lib|share)/systemd/user(/.*)?" = "gen_context(system_u:object_r:systemd_user_unit_t,s0)";
 
           "@units@/lib/systemd/system/[^/]*halt.*" = "--	gen_context(system_u:object_r:power_unit_t,s0)";
           "@units@/lib/systemd/system/[^/]*hibernate.*" = "--	gen_context(system_u:object_r:power_unit_t,s0)";
@@ -219,5 +306,61 @@
     ')
     manage_sock_files_pattern(systemd_logind_t, systemd_logind_runtime_t, systemd_logind_runtime_t)
     init_runtime_filetrans(systemd_logind_t, systemd_logind_runtime_t, sock_file, "io.systemd.Login")
+
+    gen_require(`
+      type systemd_user_unit_t;
+    ')
+
+    # The user manager (`systemd --user`, a member of
+    # `systemd_user_session_type`) owns its unit state directory
+    # `/run/user/<uid>/systemd/units`: `manager_new()` creates it with
+    # `mkdir_label()` of `xdg_user_runtime_dir("/systemd/units")`, and
+    # `unit_export_state_files()`/`unit_unlink_state_files()` write and unlink
+    # the `invocation:<unit>` symlinks in it (`symlink_atomic()`, i.e. a
+    # temporary symlink renamed into place). PID1 does the same for
+    # `/run/systemd/units`; both trees carry the unit-file type — the reference
+    # policy labels `/run/systemd/units(/.*)?` `systemd_unit_t`, and SENix
+    # mirrors that for the user copy with `systemd_user_unit_t`.
+    #
+    # The class checks fall on the type the *entry* is born with, not on the
+    # parent: `mkdir()` and `symlink()` derive the dentry label and check
+    # `create` on it (`may_create()` in `security/selinux/hooks.c`), and the
+    # rename of the temporary symlink checks `rename` on the link. Fedora's
+    # `systemd_create_unit_dirs()` (ported above) carries exactly the directory
+    # `create` half; the rest of the entry management (the `write` the manager's
+    # writability probe asks of the directory, and `add_name`/`remove_name` for
+    # writing and unlinking the state links) stays with it because SENix keeps
+    # the directory in the unit-file type. Fedora does not need those
+    # separately: its user manager keeps the directory in the runtime type it
+    # manages wholesale. Keeping the retype is the more precise option —
+    # journald (see `senix_logging`) can be given read access to the unit state
+    # without access to the rest of `systemd_user_runtime_t`.
+    systemd_create_unit_dirs(systemd_user_session_type)
+    allow systemd_user_session_type systemd_user_unit_t:dir {
+      write
+      add_name
+      remove_name
+    };
+    allow systemd_user_session_type systemd_user_unit_t:lnk_file {
+      create
+      rename
+      unlink
+    };
+
+    # The base access a systemd client domain needs (ported Fedora template,
+    # see above).
+    systemd_domain_template(systemd_user_session_type)
+
+    # The user manager resolves the system profile — the `sw` symlink in the
+    # system closure (a PATH prefix the `systemd-xdg-autostart-generator`
+    # follows). The profile is the store's `/usr` analogue and labelled `usr_t`
+    # (see `targeted/kernel/files.nix`), so reading the link is the standard
+    # "usr symlink" access; `targeted/system/init.nix` grants the same to
+    # `systemd_journal_init_t` for the identical link. Unit files themselves are
+    # no longer covered by a blanket `usr_t` read: they carry their own labels
+    # (see `targeted/system/init.nix`) and are read back with the ported
+    # `systemd_read_unit_files()` above.
+    files_read_usr_symlinks(systemd_user_session_type)
+    systemd_read_unit_files(systemd_user_session_type)
   '';
 }

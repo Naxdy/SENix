@@ -139,6 +139,7 @@ in
             ];
             restorecond_unit = [
               config.systemd.units."${config.systemd.services.restorecond.name}".unit
+              config.systemd.user.units."${config.systemd.services.restorecond.name}".unit
             ];
           };
           rules = {

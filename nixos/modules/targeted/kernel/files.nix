@@ -46,6 +46,11 @@
           # reference policy's `/.* → default_t` catch-all.
           "/lib64(/.*)?" = "gen_context(system_u:object_r:lib_t,s0)";
 
+          "/bin" = "gen_context(system_u:object_r:bin_t,s0)";
+          "/bin(/.*)?" = "gen_context(system_u:object_r:bin_t,s0)";
+
+          "/run/wrappers/bin" = "-l	gen_context(system_u:object_r:bin_t,s0)";
+
           # NixOS's system profile pointers. Everything resolves them — units,
           # generators, `mount`, `journalctl`, activation scripts, tooling — and
           # they are created by the initrd's activation stage, i.e. before the
