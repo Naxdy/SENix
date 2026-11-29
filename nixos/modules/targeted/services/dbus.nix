@@ -9,6 +9,12 @@
       dbus_broker_system_bus = lib.mkDefault true;
     };
     modules.dbus = {
+      interface.exports."dbus_role_template".content = lib.mkAfter ''
+        optional_policy(`
+          systemd_user_manager_system_status(''$1,''$1_dbusd_t)
+        ')
+      '';
+
       fileContext = {
         storePaths = {
           dbus = [

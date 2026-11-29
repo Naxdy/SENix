@@ -116,6 +116,11 @@
         '';
       };
 
+      # `/nix/store` is mounted `nosuid`
+      interface.exports."systemd_user_daemon_domain".content = lib.mkAfter ''
+        allow ''$1_systemd_t ''$3:process2 nosuid_transition;
+      '';
+
       interface.exports."systemd_role_template".content = lib.mkAfter ''
         allow ''$1_systemd_t ''$1_systemd_tmpfiles_t:process2 nosuid_transition;
 

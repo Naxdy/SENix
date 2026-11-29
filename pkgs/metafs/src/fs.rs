@@ -240,13 +240,12 @@ impl MetaFs {
 
     /// Build the `FileAttr` equivalent of `lstat(2)` on `path`.
     fn build_attr(path: &Path) -> io::Result<FileAttr> {
-        let md = fs::symlink_metadata(path).map_err(|e| {
+        let md = fs::symlink_metadata(path).inspect_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 debug!("metafs: backing lstat {}: {e}", path.display());
             } else {
                 error!("metafs: backing lstat {} failed: {e}", path.display());
             }
-            e
         })?;
         let attr = Self::file_attr_from_md(&md)?;
         if attr.kind == FileType::RegularFile && attr.perm & 0o111 == 0 {
