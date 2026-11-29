@@ -125,5 +125,7 @@ let
   ];
 in
 {
-  imports = map (e: import ./${e}.nix { inherit helpers; }) files;
+  imports = map (e: import ./${e}.nix { inherit helpers; }) files ++ [
+    ./wireplumber.nix
+  ];
 }
