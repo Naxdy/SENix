@@ -159,6 +159,20 @@
         files_mounton_tmp(''$1_systemd_t)
         domain_obj_id_change_exemption(''$1_systemd_t)
 
+        # Namespace setup for user units: the executor forks create a user
+        # namespace, mount a temporary tmpfs rootfs at /run/systemd/mount-rootfs,
+        # remount it idmapped and unmount it afterwards, all still in this
+        # domain. sys_admin is the mount capability inside that namespace;
+        # dac_read_search reads the idmapped mounts owned by other uids.
+        # files_mounton_non_security() is how refpolicy arms the other
+        # namespace builders (bubblewrap, su, sudo).
+        allow $1_systemd_t self:user_namespace create;
+        allow $1_systemd_t self:cap_userns { dac_read_search sys_admin };
+        files_mounton_non_security($1_systemd_t)
+        fs_mount_tmpfs($1_systemd_t)
+        fs_remount_tmpfs($1_systemd_t)
+        fs_unmount_xattr_fs($1_systemd_t)
+
         files_list_var_lib(''$1_systemd_tmpfiles_t);
         xserver_read_xdm_lib_files(''$1_systemd_tmpfiles_t);
 
