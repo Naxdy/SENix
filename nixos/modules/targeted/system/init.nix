@@ -132,6 +132,7 @@ in
         "@units@(/.*)?" = "gen_context(system_u:object_r:systemd_unit_t,s0)";
         "@userUnits@(/.*)?" = "gen_context(system_u:object_r:systemd_user_unit_t,s0)";
         "@packages@/lib/systemd/system(/.*)?" = "gen_context(system_u:object_r:systemd_unit_t,s0)";
+        "@packages@/etc/systemd/system(/.*)?" = "gen_context(system_u:object_r:systemd_unit_t,s0)";
 
         "@tmpfiles@/lib/tmpfiles\\.d(/.*)?" = "gen_context(system_u:object_r:systemd_tmpfiles_conf_t,s0)";
         "@systemd@/example/tmpfiles\\.d(/.*)?" =
