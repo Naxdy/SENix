@@ -116,6 +116,30 @@
         '';
       };
 
+      # Ported from Fedora's `policy/modules/system/systemd.if`. As with the
+      # read interface above, Fedora keys it on `systemd_unit_file_type`; the
+      # reference policy marks the same set with `systemdunit` instead. Fedora
+      # bundles `systemd_exec_systemctl()` with the grant — a domain allowed to
+      # query every unit is expected to drive them too — and the reference
+      # policy has the same-named interface for that half.
+      interface.exports."systemd_status_all_unit_files" = {
+        summary = "Allow the specified domain to status all systemd unit files.";
+        params = {
+          "\$1" = {
+            name = "domain";
+            description = "Domain allowed access.";
+          };
+        };
+        gen_require = ''
+          attribute systemdunit;
+          class service status;
+        '';
+        content = ''
+          systemd_exec_systemctl(''$1)
+          allow ''$1 systemdunit:service status;
+        '';
+      };
+
       # `/nix/store` is mounted `nosuid`
       interface.exports."systemd_user_daemon_domain".content = lib.mkAfter ''
         allow ''$1_systemd_t ''$3:process2 nosuid_transition;
