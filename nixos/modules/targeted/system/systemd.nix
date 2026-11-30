@@ -159,6 +159,8 @@
         files_mounton_tmp(''$1_systemd_t)
         domain_obj_id_change_exemption(''$1_systemd_t)
 
+        selinux_use_status_page(''$3)
+
         # Namespace setup for user units: the executor forks create a user
         # namespace, mount a temporary tmpfs rootfs at /run/systemd/mount-rootfs,
         # remount it idmapped and unmount it afterwards, all still in this
