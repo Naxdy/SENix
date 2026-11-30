@@ -152,6 +152,13 @@
 
         userdom_rw_stream(''$1_systemd_t);
 
+        # Needed for PrivateTmp on user units
+        files_manage_generic_tmp_dirs(''$1_systemd_t)
+        files_relabel_generic_tmp_dirs(''$1_systemd_t)
+        files_associate_tmp(''$1_systemd_t)
+        files_mounton_tmp(''$1_systemd_t)
+        domain_obj_id_change_exemption(''$1_systemd_t)
+
         files_list_var_lib(''$1_systemd_tmpfiles_t);
         xserver_read_xdm_lib_files(''$1_systemd_tmpfiles_t);
 
