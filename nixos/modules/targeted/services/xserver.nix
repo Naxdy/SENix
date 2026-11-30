@@ -1,4 +1,5 @@
-{ config, lib, ... }: {
+{ config, lib, ... }:
+{
   # SDDM's greeter is Qt Quick / QML, so Qt 6's QV4 JavaScript engine compiles
   # QML functions into anonymous executable memory. `sddm-greeter-qt6` is
   # labeled `xdm_exec_t` (the reference policy's `/usr/bin/sddm-greeter(-qt6)?`
@@ -51,4 +52,25 @@
       manage_files_pattern($1, xdm_var_lib_t, xdm_var_lib_t)
     '';
   };
+
+  config.security.selinux.modules.xserver.fileContext =
+    lib.mkIf config.services.displayManager.sddm.enable
+      {
+        storePaths.sddm = lib.unique (
+          [
+            config.services.displayManager.sddm.package
+          ]
+          ++ lib.optionals (config.services.displayManager.sddm.package ? unwrapped) [
+            config.services.displayManager.sddm.package.unwrapped
+          ]
+          ++ lib.filter (
+            p: lib.isDerivation p && (p.name or "") == "sddm-wrapped"
+          ) config.environment.systemPackages
+        );
+        rules = {
+          "@sddm@/bin/sddm" = "--	gen_context(system_u:object_r:xdm_exec_t,s0)";
+          "@sddm@/bin/sddm-greeter(-qt6)?" = "--	gen_context(system_u:object_r:xdm_exec_t,s0)";
+          "@sddm@/libexec(/.*)?" = "--	gen_context(system_u:object_r:xdm_exec_t,s0)";
+        };
+      };
 }
