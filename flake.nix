@@ -94,12 +94,27 @@
       );
 
       packages = forEachSupportedSystem (
-        { pkgs, ... }:
-        builtins.removeAttrs (pkgs.pkgsStatic.callPackage ./pkgs.nix { inherit crane; }) [
-          "override"
-          "overrideAttrs"
-          "overrideDerivation"
-        ]
+        { pkgs, system, ... }:
+        let
+          senixPackages = builtins.removeAttrs (pkgs.pkgsStatic.callPackage ./pkgs.nix { inherit crane; }) [
+            "override"
+            "overrideAttrs"
+            "overrideDerivation"
+          ];
+        in
+        senixPackages
+        // {
+          installation-cd-minimal =
+            (lib.nixosSystem {
+              inherit system;
+              modules = [
+                (import ./iso/installation-cd-minimal.nix {
+                  inherit nixpkgs;
+                  senix = self;
+                })
+              ];
+            }).config.system.build.isoImage;
+        }
       );
 
       overlays.default = final: prev: {
@@ -155,6 +170,13 @@
 
           fixed-output = pkgs.callPackage ./tests/fixed-output/test.nix {
             inherit (self.nixosModules) senix;
+          };
+
+          installation-cd-boot = pkgs.callPackage ./tests/installation-cd-boot/test.nix {
+            inherit system;
+            nixosLib = nixpkgs.lib;
+            nixpkgsSrc = pkgs.path;
+            senixFlake = self;
           };
         }
       );

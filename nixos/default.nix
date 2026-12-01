@@ -683,6 +683,7 @@ in
     # ensure the loop module is available as early as possible.
     boot.kernelModules = [
       "loop"
+      "fuse"
     ];
 
     # The store overlay activation mounts the metadata SquashFS via a loop device
@@ -690,6 +691,7 @@ in
     # ensure the loop module is available to the initrd too.
     boot.initrd.kernelModules = [
       "loop"
+      "fuse"
     ];
 
     security.lsm = [
