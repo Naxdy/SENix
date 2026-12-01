@@ -136,6 +136,10 @@
             inherit (self.nixosModules) senix;
           };
 
+          polkit-helper = pkgs.callPackage ./tests/polkit-helper/test.nix {
+            inherit (self.nixosModules) senix;
+          };
+
           restorecond-store = pkgs.callPackage ./tests/restorecond-store/test.nix {
             inherit (self.nixosModules) senix;
           };
