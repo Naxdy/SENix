@@ -855,7 +855,7 @@ in
       services = {
         # Prepares the necessary prerequisites for mounting the metacopy overlay.
         selinux-init = {
-          wantedBy = [ "initrd-fs.target" ];
+          requiredBy = [ "initrd-fs.target" ];
           before = [ "initrd-fs.target" ];
           path = [
             pkgs.policycoreutils
@@ -877,10 +877,6 @@ in
           };
           script = ''
             set -euo pipefail
-
-            sleep 1
-
-            load_policy -i
 
             fc=/etc/selinux/targeted/contexts/files/file_contexts
             setfiles -F "$fc" /etc/selinux/targeted
@@ -934,17 +930,18 @@ in
         };
 
         selinux-metafs = {
-          wantedBy = [ "selinux-init.service" ];
+          requiredBy = [ "selinux-init.service" ];
           before = [ "selinux-init.service" ];
           serviceConfig = {
-            Type = "exec";
-            # `--switch-root`: the overlay must survive the initrd root switch;
-            # systemd itself relabels /nix/store immediately after the switch
-            # (through this very overlay), so there is no chance to re-mount.
-            # source == mountpoint here.
+            Type = "notify";
             ExecStart = "${lib.getExe pkgs.metafs} -f /sysroot/nix/store /sysroot/nix/store -o nosuid,nodev,fscontext=system_u:object_r:senix_meta_t:s0 --seclabel";
+            Restart = "on-failure";
+            RestartSec = "5s";
+            TimeoutStartSec = "30s";
           };
           unitConfig = {
+            StartLimitBurst = 5;
+            StartLimitIntervalSec = "60s";
             DefaultDependencies = false;
             IgnoreOnIsolate = true;
             SurviveFinalKillSignal = true;
@@ -1000,12 +997,7 @@ in
       # The value for `ExecStart` doesn't actually matter, but for consistency's
       # sake it's nice to have it be the same as the initrd one.
       selinux-metafs = {
-        serviceConfig = {
-          inherit (config.boot.initrd.systemd.services.selinux-metafs.serviceConfig)
-            ExecStart
-            Type
-            ;
-        };
+        inherit (config.boot.initrd.systemd.services.selinux-metafs) serviceConfig;
         restartIfChanged = false;
         unitConfig = builtins.removeAttrs config.boot.initrd.systemd.services.selinux-metafs.unitConfig [
           "RequiresMountsFor"

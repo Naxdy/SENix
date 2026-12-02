@@ -19,5 +19,11 @@ fuser = "0.18"
 libc = "0.2"
 log = "0.4"
 mimalloc = { version = "0.1.52", features = ["override"] }
-nix = { version = "0.31", features = ["fs", "feature", "process", "term"] }
+nix = { version = "0.31", features = [
+  "fs",
+  "feature",
+  "process",
+  "socket",
+  "term",
+] }
 regex = "1"

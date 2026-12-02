@@ -16,7 +16,7 @@
 
 ### Initrd (`boot.initrd.systemd.services`, order enforced by unit deps)
 
-1. `selinux-metafs` mounts the metafs overlay at `/sysroot/nix/store` (source == mountpoint) before any relabeling, with `--seclabel` and `fscontext=system_u:object_r:senix_meta_t:s0`. The daemon is built to survive switch-root (see metafs).
+1. `selinux-metafs` mounts the metafs overlay at `/sysroot/nix/store` (source == mountpoint) before any relabeling, with `--seclabel` and `fscontext=system_u:object_r:senix_meta_t:s0`. The daemon is built to survive switch-root (see metafs), and runs as `Type=notify`: it sends `READY=1` only after the mount is attached, so a daemon that dies during mounting fails the unit; then `selinux-init` and `initrd-fs.target` fail and the boot stops in the initrd emergency instead of switch-rooting into a bare store.
 2. `selinux-init` (oneshot, `before=initrd-fs.target`):
    - exposes the linked policy artifact through `/etc/selinux/<type>` (initrd `contents` symlinks to `policy`, `contexts` and `seusers`), then loads it; the policy is already fully compiled and linked;
    - registers `/run/systemd/relabel-extra.d/10-senix.relabel` listing `/etc`, `/var`, `/home`, `/usr` for systemd to relabel post-initrd (`/nix` and the host store are relabeled by this unit);

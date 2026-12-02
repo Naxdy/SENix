@@ -20,6 +20,9 @@ use clap::Parser;
 use fuser::{Config, MountOption, Session, SessionACL};
 use log::{Metadata, Record, debug};
 use metafs::fs::MetaFs;
+use nix::sys::socket::{
+    AddressFamily, MsgFlags, SockFlag, SockType, UnixAddr, connect, send, socket as open_socket,
+};
 
 // Avoid musl's default allocator due to lackluster performance
 // https://nickb.dev/blog/default-musl-allocator-considered-harmful-to-performance
@@ -278,6 +281,40 @@ fn translate_mount_option(config: &mut Config, option: &str) {
     }
 }
 
+/// Send `READY=1` to the systemd notify socket, if there is one.
+///
+/// The unit runs with `Type=notify`, so its start job only completes once the
+/// daemon reports ready — here, after `mount(2)` has attached the filesystem.
+/// A daemon that dies during mount therefore fails the unit instead of being
+/// considered started just because it was exec'd. Best effort: mount(8) and
+/// manual runs have no `NOTIFY_SOCKET`.
+fn notify_ready() {
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    // Abstract sockets are passed with a leading '@'; `UnixAddr` adds the
+    // leading NUL itself.
+    let address = match socket.as_bytes() {
+        [b'@', name @ ..] => UnixAddr::new_abstract(name),
+        _ => UnixAddr::new(socket.as_os_str()),
+    };
+    let Ok(address) = address else {
+        return;
+    };
+    let Ok(fd) = open_socket(
+        AddressFamily::Unix,
+        SockType::Datagram,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    ) else {
+        return;
+    };
+    if connect(fd.as_raw_fd(), &address).is_ok() {
+        let _ = send(fd.as_raw_fd(), b"READY=1", MsgFlags::empty());
+    }
+    // `OwnedFd` closes the descriptor on drop.
+}
+
 /// Mount and serve in the calling process (blocking until unmount).
 fn mount_foreground(
     source: &Path,
@@ -287,7 +324,10 @@ fn mount_foreground(
 ) -> io::Result<()> {
     let fs = MetaFs::new(source)?;
     write_kmsg(&format!("metafs: mounting {}", mountpoint.display()));
-    let result = serve_filesystem(fs, mountpoint, config, seclabel, || Ok(()));
+    let result = serve_filesystem(fs, mountpoint, config, seclabel, || {
+        notify_ready();
+        Ok(())
+    });
     write_kmsg(&format!(
         "metafs: {}",
         if result.is_ok() {
@@ -411,6 +451,7 @@ fn mount_daemonized(
                 // caller's streams, then serve requests.
                 let signal_ready = || {
                     drop(ready.take());
+                    notify_ready();
                     detach_stdio();
                     Ok(())
                 };

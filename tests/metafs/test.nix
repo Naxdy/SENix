@@ -59,6 +59,10 @@ testers.runNixOSTest {
               f"grep -q {mnt} /proc/self/mounts",
               timeout=dt.timedelta(seconds=30),
           )
+          # The session must stay answerable and keep its `metafs` source name
+          # in `/proc/mounts` while the boot readiness notification fires.
+          machine.succeed(f"grep -q '^metafs {mnt} ' /proc/self/mounts")
+          machine.succeed(f"stat -c %i {mnt}")
 
       with subtest("reads pass through to the underlying filesystem exactly"):
           machine.succeed(f'test "$(cat "{mnt}/hello.txt")" = "hello world"')

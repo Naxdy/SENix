@@ -159,6 +159,10 @@
             inherit (self.nixosModules) senix;
           };
 
+          metafs-failure = pkgs.callPackage ./tests/metafs-failure/test.nix {
+            inherit (self.nixosModules) senix;
+          };
+
           selinux-switch = pkgs.callPackage ./tests/selinux-switch/test.nix {
             inherit (self.nixosModules) senix;
           };
