@@ -372,6 +372,8 @@
   };
 
   config.security.selinux.modules.systemd.typeEnforcement = lib.mkAfter ''
+    fs_watch_memory_pressure(systemd_hostnamed_t)
+
     auth_use_nsswitch(systemd_user_runtime_dir_t)
 
     gen_require(`
