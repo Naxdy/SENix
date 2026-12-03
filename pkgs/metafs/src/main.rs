@@ -339,6 +339,18 @@ fn mount_foreground(
     result
 }
 
+// `FUSE_DEV_IOC_SYNC_INIT` (`_IO(229, 3)`, Linux 6.18+). Marks the device
+// descriptor as expecting a synchronous INIT: a read that starts before
+// `mount(2)` has attached the descriptor then *waits* for the mount instead
+// of failing with `EPERM`, which is what a plain read on an unattached
+// `/dev/fuse` returns.
+nix::ioctl_none!(
+    /// Send `FUSE_DEV_IOC_SYNC_INIT` on a `/dev/fuse` descriptor.
+    fuse_dev_ioc_sync_init,
+    229,
+    3
+);
+
 /// Create a session and serve until unmounted.
 ///
 /// With `--seclabel`, the `SELinux` policy declares fuse `fs_use_xattr`, so the
@@ -370,6 +382,15 @@ fn serve_filesystem(
         .write(true)
         .open("/dev/fuse")
         .map_err(|e| io::Error::new(e.kind(), format!("open /dev/fuse: {e}")))?;
+    // The session thread below reads INIT immediately after being spawned, so
+    // it can win the race against `mount(2)`. Without sync-init that read
+    // fails with EPERM, closes the descriptor, and the ensuing `mount(2)`
+    // dies with EBADF. The ioctl makes the read block until the connection is
+    // attached, removing the race. Best effort: kernels before 6.18 lack it
+    // and keep the previous (flaky) behavior.
+    // SAFETY: `fuse` is a freshly opened /dev/fuse descriptor and the ioctl
+    // takes no argument.
+    let _ = unsafe { fuse_dev_ioc_sync_init(fuse.as_raw_fd()) };
     let data = fuse_mount_data(fuse.as_raw_fd(), mountpoint, "seclabel")?;
     let target = mountpoint.to_path_buf();
     let config = config.clone();
