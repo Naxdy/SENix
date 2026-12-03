@@ -77,6 +77,7 @@ STRIP_USR = [
     "fail2ban",
     "init",
     "logging",
+    "networkmanager",
     "nscd",
     "pipewire",
     "selinuxutil",

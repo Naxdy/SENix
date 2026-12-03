@@ -724,53 +724,23 @@
           lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_etc_rw_t,s0)";
         # "/usr/lib/NetworkManager/nm-dispatcher.*" =
         #   "-- gen_context(system_u:object_r:NetworkManager_initrc_exec_t,s0)";
-        "/nix/store/[^/]+/lib/NetworkManager/nm-dispatcher.*" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_initrc_exec_t,s0)";
         # "/usr/lib/networkmanager/nm-dispatcher.*" =
         #   "-- gen_context(system_u:object_r:NetworkManager_initrc_exec_t,s0)";
-        "/nix/store/[^/]+/lib/networkmanager/nm-dispatcher.*" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_initrc_exec_t,s0)";
         # "/usr/libexec/nm-dispatcher.*" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/libexec/nm-dispatcher.*" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         # "/usr/libexec/iwd" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/libexec/iwd" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         # "/usr/lib/systemd/system/[^/]*NetworkManager.*" =
         #   "-- gen_context(system_u:object_r:NetworkManager_unit_t,s0)";
-        "/nix/store/[^/]+/lib/systemd/system/[^/]*NetworkManager.*" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_unit_t,s0)";
         # "/usr/lib/systemd/system/[^/]*iwd.*" = "-- gen_context(system_u:object_r:NetworkManager_unit_t,s0)";
-        "/nix/store/[^/]+/lib/systemd/system/[^/]*iwd.*" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_unit_t,s0)";
         # "/usr/lib/systemd/system/[^/]*wpa_supplicant.*" =
         #   "-- gen_context(system_u:object_r:NetworkManager_unit_t,s0)";
-        "/nix/store/[^/]+/lib/systemd/system/[^/]*wpa_supplicant.*" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_unit_t,s0)";
         # "/usr/bin/NetworkManager" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/bin/NetworkManager" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         # "/usr/bin/NetworkManagerDispatcher" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/bin/NetworkManagerDispatcher" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         # "/usr/bin/iwctl" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/bin/iwctl" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         # "/usr/bin/iwmon" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/bin/iwmon" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         # "/usr/bin/nm-system-settings" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/bin/nm-system-settings" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         # "/usr/bin/wicd" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/bin/wicd" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         # "/usr/bin/wpa_cli" = "-- gen_context(system_u:object_r:wpa_cli_exec_t,s0)";
-        "/nix/store/[^/]+/bin/wpa_cli" =
-          lib.mkDefault "-- gen_context(system_u:object_r:wpa_cli_exec_t,s0)";
         # "/usr/bin/wpa_supplicant" = "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-        "/nix/store/[^/]+/bin/wpa_supplicant" =
-          lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
         "/var/lib/iwd(/.*)?" = lib.mkDefault "gen_context(system_u:object_r:NetworkManager_var_lib_t,s0)";
         "/var/lib/wicd(/.*)?" = lib.mkDefault "gen_context(system_u:object_r:NetworkManager_var_lib_t,s0)";
         "/var/lib/NetworkManager(/.*)?" =
