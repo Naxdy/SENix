@@ -22,11 +22,29 @@ let
         })
         "${nixpkgsSrc}/nixos/modules/testing/test-instrumentation.nix"
         {
-          # The AVC gate counts every denial, so the kernel's printk rate
-          # limiter must not drop any.
+          # The AVC gate only counts denials from after switch-root, so the
+          # kernel's printk rate limiter must not drop any.
           boot.kernel.sysctl."kernel.printk_ratelimit" = 0;
           # Read by the channel check; not part of the real image.
           environment.systemPackages = [ pkgs.jq ];
+          # Marks the point where the host system takes over from the initrd.
+          # The initrd relabels the store only piecemeal, so denials while it
+          # is running are expected; the gate below counts only what comes
+          # after this line.
+          systemd.services.senix-switchroot-marker = {
+            description = "Print a console marker once the host system runs";
+            wantedBy = [ "sysinit.target" ];
+            before = [ "sysinit.target" ];
+            unitConfig.DefaultDependencies = false;
+            serviceConfig = {
+              Type = "oneshot";
+              # The serial device directly, not /dev/console: `console=tty0` is
+              # last on the kernel command line, so /dev/console is the VGA tty.
+              # Also not the journal: journald reading /dev/kmsg can itself be
+              # denied under enforcement.
+              ExecStart = "${pkgs.bash}/bin/bash -c 'echo SENIX-SWITCHROOT > /dev/${qemu-common.qemuSerialDevice}'";
+            };
+          };
         }
       ];
     }).config.system.build.isoImage;
@@ -65,8 +83,22 @@ testers.runNixOSTest {
     ''
       import datetime as dt
 
+      # Printed by the test-only `senix-switchroot-marker` service as soon as
+      # the host system runs. Everything before it was logged by the initrd.
+      MARKER = "SENIX-SWITCHROOT"
+
       machine = create_machine("${startCommand}", name="machine")
       machine.start()
+
+      def avcs_after_switchroot():
+          console_log = machine.get_console_log()
+          marker_at = console_log.find(MARKER)
+          assert marker_at >= 0, "the switch-root console marker was never printed"
+          return [
+              line
+              for line in console_log[marker_at + len(MARKER) :].splitlines()
+              if "avc:" in line
+          ]
 
       with subtest("the installer boots to multi-user.target"):
           machine.wait_for_unit("multi-user.target", timeout=dt.timedelta(minutes=15))
@@ -87,8 +119,14 @@ testers.runNixOSTest {
       # should still be in the log. The serial console captures every kernel
       # audit line from initrd onwards (`journalctl -k` depends on journald
       # reading /dev/kmsg, which enforcement itself can deny).
-      console_avcs = [line for line in machine.full_console_log if "avc:" in line]
-      print("[senix] AVC denials observed during boot:\n" + "\n".join(console_avcs))
+      #
+      # Denials from the initrd are expected (its relabeling is only piecemeal),
+      # so only what was logged after switch-root is listed.
+      console_avcs = avcs_after_switchroot()
+      print(
+          f"[senix] {len(console_avcs)} AVC denial(s) after switch-root:\n"
+          + "\n".join(console_avcs)
+      )
       print("[senix] failed units:", machine.succeed("systemctl --failed --no-legend || true"))
 
       with subtest("the console autologins the nixos user"):
@@ -117,14 +155,16 @@ testers.runNixOSTest {
               "nix store verify --no-trust -r --option experimental-features nix-command /run/current-system"
           )
 
-      # Last: the boot has settled, so count every AVC it logged.
+      machine.shutdown()
+
+      # Last: the boot has settled, so count every AVC it logged after
+      # switch-root. Denials from the initrd do not gate the test; denials from
+      # the shutdown are logged after it and do.
       # `kernel.printk_ratelimit` is disabled in the image so nothing is dropped
       # by the kernel's rate limiter.
-      with subtest("no AVCs were logged during boot"):
+      with subtest("no AVCs were logged after switch-root"):
           # Recollect at the end: the checks above can emit denials too.
-          avcs = [line for line in machine.full_console_log if "avc:" in line]
-          assert not avcs, f"{len(avcs)} AVC(s) were logged"
-
-      machine.shutdown()
+          avcs = avcs_after_switchroot()
+          assert not avcs, f"{len(avcs)} AVC(s) were logged after switch-root"
     '';
 }
