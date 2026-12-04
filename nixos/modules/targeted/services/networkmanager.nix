@@ -14,6 +14,10 @@
         domain_entry_file(NetworkManager_t,bin_t)
         read_lnk_files_pattern(NetworkManager_t,NetworkManager_etc_rw_t,NetworkManager_etc_rw_t)
         allow NetworkManager_t self:capability sys_resource;
+
+        optional_policy(`
+          nscd_systemctl(NetworkManager_t)
+        ')
       '';
 
       fileContext = {
