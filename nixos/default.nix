@@ -468,6 +468,33 @@ in
         SELinux enforcement mode.
       '';
     };
+
+    metafs = mkOption {
+      type = types.submodule {
+        options = {
+          remountReadOnly = mkOption {
+            type = types.bool;
+            default = true;
+            example = false;
+            description = ''
+              Whether to remount the store read-only once the boot reaches
+              `sysinit`, through `selinux-metafs-remount`.
+
+              metafs only ever mounts *over* `/nix/store`; the mount it covers is
+              left exactly as the boot put it there. On an installed system that
+              is a writable store, which Nix makes read-only for every process but
+              the daemon — the equivalent lock-down on top of metafs is this
+              option. Images that need the store writable for every process (the
+              installation media, whose store is a live overlay) disable it.
+            '';
+          };
+        };
+      };
+      default = { };
+      description = ''
+        Settings for the metafs store overlay.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -477,9 +504,13 @@ in
         message = ''
           With SELinux enabled, the Nix store must not be mounted readonly.
 
-          The Nix store is automatically remounted readonly at a later point in the boot process, when it is safe to do so.
+          Read-only-ness of the store is enforced on top of the metafs overlay instead, by
+          `security.selinux.metafs.remountReadOnly` (enabled by default), which remounts it readonly
+          once it is safe to do so.
 
-          Please remove `ro` from the options declared in `config.boot.nixStoreMountOpts` or disable SELinux.
+          Please remove `ro` from the options declared in `config.boot.nixStoreMountOpts`, or disable
+          `security.selinux.metafs.remountReadOnly` (which leaves the store writable for every
+          process), or disable SELinux.
         '';
       }
       {
@@ -530,12 +561,19 @@ in
     # here instead.
     #
     # Nix runs the hook after `restoreProcessContext()`, i.e. back in the
-    # caller's mount namespace, where `/nix/store` is still read-only. So the
-    # relabel is delegated to a transient systemd unit: `PrivateMounts=` gives it
-    # a private mount namespace, in which the store can be remounted writable
+    # caller's mount namespace, where `/nix/store` is read-only again whenever
+    # `metafs.remountReadOnly` is on. So the relabel is delegated to a transient
+    # systemd unit: `PrivateMounts=` gives it a private mount namespace, in
+    # which the store can be remounted writable
     # (`LocalStore::makeStoreWritable()` does the same for the daemon).
     # `restorecon` then writes the contexts through the overlay, so they live in
     # metafs' in-memory map like every other label.
+    #
+    # `DefaultDependencies=no` matters: the hook also runs for builds made during
+    # `sysinit` (the installer's `nix-channel-init`), and a service's default
+    # dependencies put it `After=sysinit.target` — which those builds are still
+    # holding up, so the unit could otherwise never start. The other half of
+    # those defaults (being stopped before shutdown) is spelled out below.
     nix.settings.post-build-hook =
       let
         relabelStorePath = pkgs.writeShellScript "senix-relabel-store-path" ''
@@ -548,6 +586,9 @@ in
           for out in ''${OUT_PATHS:-}; do
             ${lib.getExe' pkgs.systemd "systemd-run"} --quiet --collect --wait \
               --unit="senix-store-relabel-$$-$RANDOM" \
+              --property=DefaultDependencies=no \
+              --property=Conflicts=shutdown.target \
+              --property=Before=shutdown.target \
               --property=PrivateMounts=yes \
               --property=Type=oneshot \
               ${relabelStorePath} "$out"
@@ -955,7 +996,7 @@ in
     };
 
     systemd.services = {
-      selinux-metafs-remount = {
+      selinux-metafs-remount = lib.mkIf cfg.metafs.remountReadOnly {
         description = "Remount MetaFS Store";
         wantedBy = [
           "sysinit.target"
