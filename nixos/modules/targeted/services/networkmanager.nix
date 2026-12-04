@@ -11,13 +11,18 @@
   config = {
     security.selinux.modules.networkmanager = lib.mkIf config.networking.networkmanager.enable {
       typeEnforcement = lib.mkAfter ''
-        domain_entry_file(NetworkManager_t,bin_t)
         read_lnk_files_pattern(NetworkManager_t,NetworkManager_etc_rw_t,NetworkManager_etc_rw_t)
-        allow NetworkManager_t self:capability sys_resource;
 
-        optional_policy(`
-          nscd_systemctl(NetworkManager_t)
-        ')
+        ${lib.optionalString config.networking.resolvconf.enable ''
+          # NetworkManager drives openresolv with `rc-manager=resolvconf`: the
+          # wrapper runs from its DNS manager on every connection, and the
+          # boot-time resolvconf.service shares the script through an explicit
+          # SELinuxContext. `custom/services/resolvconf.nix` puts the script in
+          # its own domain; this is the transition into it.
+          optional_policy(`
+            resolvconf_domtrans(NetworkManager_t)
+          ')
+        ''}
       '';
 
       fileContext = {
@@ -79,16 +84,8 @@
             lib.mkDefault "-- gen_context(system_u:object_r:wpa_cli_exec_t,s0)";
           "@networkmanager@/bin/wpa_supplicant" =
             lib.mkDefault "-- gen_context(system_u:object_r:NetworkManager_exec_t,s0)";
-
-          "/run/resolvconf(/.*)?" = lib.mkIf config.networking.resolvconf.enable (
-            lib.mkDefault "gen_context(system_u:object_r:NetworkManager_runtime_t,s0)"
-          );
         };
       };
     };
-
-    systemd.services.resolvconf.serviceConfig.SELinuxContext = lib.mkIf (
-      config.networking.networkmanager.enable && config.networking.resolvconf.enable
-    ) "system_u:system_r:NetworkManager_t:s0";
   };
 }

@@ -1,0 +1,5 @@
+{ ... }: {
+  imports = [
+    ./resolvconf.nix
+  ];
+}
