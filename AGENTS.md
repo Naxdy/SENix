@@ -58,14 +58,15 @@
 
 When adding new rules to SENix modules, always follow these guidelines:
 
-- NEVER add new permissions to `unlabeled_t` or `default_t`
-- When adding new rules that grant permissions, make sure to only grant the **absolute minimum** of permissions necessary for an app to function properly
-- Ideally, look to the refpolicy or Fedora's SELinux policy as a guideline for common use cases and best practices
-- ALWAYS see what other distributions are doing to solve a problem you have before going at it on your own
-- Only when that's not possible, or when NixOS' unique setup necessitates bespoke rules, should you implement custom logic
+- NEVER add new permissions to `unlabeled_t` or `default_t`.
+- When adding new rules that grant permissions, make sure to only grant the **absolute minimum** of permissions necessary for an app to function properly.
+- Ideally, look to the refpolicy or Fedora's SELinux policy as a guideline for common use cases and best practices.
+- ALWAYS see what other distributions are doing to solve a problem you have before going at it on your own.
+- Only when that's not possible, or when NixOS' unique setup necessitates bespoke rules, should you implement custom logic.
 - When adding rules, always prefer using existing macros / interfaces over writing raw `allow` (or similar) statements.
   Keep in mind to also consider SENix-native modules' interfaces here, not just the refpolicy.
-- Before extending the permissions of certain apps, consider alternative less impactful approaches.
+- When adding a new module (be it from scratch or by porting it from somewhere), consider interfaces / macros to add that might be useful for downstream consumers of the module.
+- Before extending the permissions of certain apps, consider alternative, less impactful, or more idomatic approaches.
   For example, some apps (such as OpenSSH) support building against SELinux, which allows them to interface with it directly, negating the necessity for many custom rules.
 - When adding new rules, include comments / documentation about:
   - Why the rule(s) is/are necessary
