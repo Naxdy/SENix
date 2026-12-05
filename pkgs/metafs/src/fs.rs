@@ -23,9 +23,10 @@
 //! mount namespace while every other process still sees a read-only overlay.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +42,14 @@ use fuser::{
     WriteFlags,
 };
 use log::{debug, error};
+use nix::dir::Dir;
+use nix::fcntl::{AtFlags, OFlag, openat, readlinkat, renameat};
+use nix::sys::stat::{
+    FchmodatFlags, FileStat, Mode, UtimensatFlags, fchmodat, fstat, fstatat, mkdirat, mknodat,
+    utimensat,
+};
+use nix::sys::time::TimeSpec;
+use nix::unistd::{Gid, Uid, UnlinkatFlags, faccessat, linkat, mkfifoat, symlinkat, unlinkat};
 use std::time::UNIX_EPOCH;
 
 use crate::xattrs::{SetError, XattrStore};
@@ -77,6 +86,8 @@ pub struct MetaFs {
     /// the open handle itself — and also when the overlay is stacked directly
     /// on top of its own source.
     source_fd: File,
+    /// The backing directory as given on the command line, for [`Self::reopen`].
+    source: PathBuf,
     /// Count of FUSE requests served (diagnostics: reveals whether the kernel
     /// is still routing requests to us after an initrd root switch).
     requests: Arc<AtomicU64>,
@@ -114,7 +125,71 @@ pub struct MetaFs {
     next_fh: AtomicU64,
 }
 
+/// Building the attributes the kernel is handed from a raw `stat(2)` result.
+trait FileAttrExt: Sized {
+    fn from_stat(st: &FileStat) -> io::Result<Self>;
+}
+
+impl FileAttrExt for FileAttr {
+    fn from_stat(st: &FileStat) -> io::Result<Self> {
+        let kind = match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => FileType::Directory,
+            libc::S_IFREG => FileType::RegularFile,
+            libc::S_IFLNK => FileType::Symlink,
+            libc::S_IFCHR => FileType::CharDevice,
+            libc::S_IFBLK => FileType::BlockDevice,
+            libc::S_IFIFO => FileType::NamedPipe,
+            libc::S_IFSOCK => FileType::Socket,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("unknown file type for inode {}", st.st_ino),
+                ));
+            }
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Ok(Self {
+            ino: INodeNo(st.st_ino),
+            size: st.st_size.max(0) as u64,
+            blocks: st.st_blocks.max(0) as u64,
+            atime: UNIX_EPOCH + Duration::from_secs(st.st_atime.max(0) as u64),
+            mtime: UNIX_EPOCH + Duration::from_secs(st.st_mtime.max(0) as u64),
+            ctime: UNIX_EPOCH + Duration::from_secs(st.st_ctime.max(0) as u64),
+            crtime: UNIX_EPOCH,
+            kind,
+            perm: (st.st_mode & 0o7777) as u16,
+            nlink: st.st_nlink as u32,
+            uid: st.st_uid,
+            gid: st.st_gid,
+            rdev: st.st_rdev as u32,
+            flags: 0,
+            blksize: 4096,
+        })
+    }
+}
+
 impl MetaFs {
+    /// The backing descriptor every `*at(2)` call is resolved against.
+    const fn dir(&self) -> &File {
+        &self.source_fd
+    }
+
+    /// Re-open the backing descriptor in the current mount namespace and
+    /// re-anchor the working directory on it.
+    ///
+    /// A descriptor carries the mounts of the namespace it was resolved in, and
+    /// `new` runs before the mount exists. The serving thread leaves that
+    /// namespace before it starts (see `main.rs`) so its own resolution cannot
+    /// reach the mount; the descriptor has to be taken again afterwards, or it
+    /// keeps resolving in the namespace the mount lives in.
+    pub fn reopen(&mut self) -> io::Result<()> {
+        let source_fd = File::open(&self.source)?;
+        nix::unistd::fchdir(&source_fd).map_err(|e| io::Error::from_raw_os_error(e as i32))?;
+        debug!("metafs: backing re-anchored at {}", self.source.display());
+        self.source_fd = source_fd;
+        Ok(())
+    }
+
     /// Create a filesystem backed by `source`.
     ///
     /// `source` must exist and be a directory and may be the same path as the
@@ -139,13 +214,23 @@ impl MetaFs {
         // independent of the process root (which may no longer resolve after
         // an initrd root switch).
         nix::unistd::fchdir(&source_fd).map_err(|e| io::Error::from_raw_os_error(e as i32))?;
+        // SAFETY: `source_fd` is valid and `st` is a valid out-pointer; the
+        // magic identifies the backing filesystem in the log (overlayfs is
+        // 0x794c7630, a fuse mount 0x65735546).
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        let fstype = if unsafe { libc::fstatfs(source_fd.as_raw_fd(), st.as_mut_ptr()) } == 0 {
+            format!("{:#x}", unsafe { st.assume_init() }.f_type)
+        } else {
+            "?".to_string()
+        };
         debug!(
-            "metafs: backing via dirfd={}, source={}",
+            "metafs: backing via dirfd={}, source={}, fstype={fstype}",
             source_fd.as_raw_fd(),
             source.display()
         );
         Ok(Self {
             source_fd,
+            source: source.to_path_buf(),
             requests: Arc::new(AtomicU64::new(0)),
             inodes: DashMap::new(),
             next_ino: AtomicU64::new(2),
@@ -165,6 +250,24 @@ impl MetaFs {
             Some(PathBuf::from("."))
         } else {
             self.inodes.get(&ino.0).map(|node| node.path.clone())
+        }
+    }
+
+    /// Compose the backing path of a directory entry from its parent's path.
+    ///
+    /// The root resolves to `.`, and `Path::join` would make that `./name`.
+    /// The distinction matters: the mount is attached at the backing root
+    /// itself, and a path walk crosses an attached mount only on the `.`
+    /// component — a bare `name` lookup goes straight to the backing dentry,
+    /// while `./name` re-enters this daemon's own FUSE mount. Every re-entry is
+    /// a nested request back to this process (which deadlocks once its serving
+    /// threads are used up) and it makes the daemon's own writes obey the
+    /// read-only flag the caller's mount carries. Compose without the prefix.
+    fn join(parent: &Path, name: &OsStr) -> PathBuf {
+        if parent == Path::new(".") {
+            PathBuf::from(name)
+        } else {
+            parent.join(name)
         }
     }
 
@@ -238,16 +341,18 @@ impl MetaFs {
             .or_insert_with(|| self.next_ino.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// Build the `FileAttr` equivalent of `lstat(2)` on `path`.
-    fn build_attr(path: &Path) -> io::Result<FileAttr> {
-        let md = fs::symlink_metadata(path).inspect_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
+    /// Build the `FileAttr` equivalent of `lstat(2)` on `path`, resolved from
+    /// the backing descriptor.
+    fn build_attr(&self, path: &Path) -> io::Result<FileAttr> {
+        let st = fstatat(self.dir(), path, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| {
+            if e == nix::errno::Errno::ENOENT {
                 debug!("metafs: backing lstat {}: {e}", path.display());
             } else {
                 error!("metafs: backing lstat {} failed: {e}", path.display());
             }
+            io::Error::from(e)
         })?;
-        let attr = Self::file_attr_from_md(&md)?;
+        let attr = FileAttr::from_stat(&st)?;
         if attr.kind == FileType::RegularFile && attr.perm & 0o111 == 0 {
             log::debug!(
                 "metafs: non-exec regular {} perm={:#06o} size={}",
@@ -266,14 +371,11 @@ impl MetaFs {
     /// stacked directly on top of its own source.
     fn build_attr_for(&self, ino: INodeNo) -> io::Result<FileAttr> {
         if ino == INodeNo::ROOT {
-            let mut attr = match self.source_fd.metadata() {
-                Ok(md) => Self::file_attr_from_md(&md),
+            let mut attr = match fstatat(self.dir(), Path::new("."), AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(st) => FileAttr::from_stat(&st),
                 Err(e) => {
-                    error!(
-                        "metafs: fstat of backing fd {} failed: {e}",
-                        self.source_fd.as_raw_fd()
-                    );
-                    return Err(e);
+                    error!("metafs: fstat of the backing root failed: {e}");
+                    return Err(e.into());
                 }
             }?;
             attr.ino = INodeNo::ROOT;
@@ -283,43 +385,11 @@ impl MetaFs {
             error!("metafs: no path for inode {ino}");
             io::Error::new(ErrorKind::NotFound, format!("no path for inode {ino}"))
         })?;
-        let mut attr = Self::build_attr(&path)?;
+        let mut attr = self.build_attr(&path)?;
         // The caller addresses this inode by its *overlay* number; never echo
         // the backing inode (hard-link aliases differ per path, not per inode).
         attr.ino = ino;
         Ok(attr)
-    }
-
-    /// Convert raw metadata into the `FileAttr` we report to the kernel.
-    fn file_attr_from_md(md: &fs::Metadata) -> io::Result<FileAttr> {
-        let kind = FileType::from_std(md.file_type()).ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::InvalidData,
-                format!("unknown file type for inode {}", md.ino()),
-            )
-        })?;
-        #[allow(clippy::cast_possible_truncation)]
-        Ok(FileAttr {
-            ino: INodeNo(md.ino()),
-            size: md.len(),
-            blocks: md.blocks(),
-            atime: md.accessed().unwrap_or(UNIX_EPOCH),
-            mtime: md.modified().unwrap_or(UNIX_EPOCH),
-            ctime: UNIX_EPOCH
-                .checked_add(Duration::from_secs(
-                    u64::try_from(md.ctime().max(0)).unwrap_or(0),
-                ))
-                .unwrap_or(UNIX_EPOCH),
-            crtime: md.created().unwrap_or(UNIX_EPOCH),
-            kind,
-            perm: (md.mode() & 0o7777) as u16,
-            nlink: md.nlink() as u32,
-            uid: md.uid(),
-            gid: md.gid(),
-            rdev: md.rdev() as u32,
-            flags: 0,
-            blksize: 4096,
-        })
     }
 
     /// Convert a nix errno into an `io::Error` for reply propagation.
@@ -331,31 +401,27 @@ impl MetaFs {
     ///
     /// `TimeOrNow::Now` is expressed as `UTIME_NOW` so the kernel can stamp the
     /// current time itself.
-    fn set_times(path: &Path, atime: TimeOrNow, mtime: TimeOrNow) -> io::Result<()> {
-        use std::ffi::CString;
-        let c_path = CString::new(path.as_os_str().as_encoded_bytes())?;
-        let mut times = [libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        }; 2];
-        for (slot, time) in times.iter_mut().zip([atime, mtime]) {
+    fn set_times(&self, path: &Path, atime: TimeOrNow, mtime: TimeOrNow) -> io::Result<()> {
+        fn spec(time: TimeOrNow) -> TimeSpec {
             match time {
                 TimeOrNow::SpecificTime(t) => {
                     let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-                    slot.tv_sec = i64::try_from(d.as_secs()).unwrap_or(i64::MAX);
-                    slot.tv_nsec = i64::from(d.subsec_nanos());
+                    TimeSpec::new(
+                        i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                        i64::from(d.subsec_nanos()),
+                    )
                 }
-                TimeOrNow::Now => slot.tv_nsec = libc::UTIME_NOW,
+                TimeOrNow::Now => TimeSpec::UTIME_NOW,
             }
         }
-        // SAFETY: `c_path` is NUL-terminated and remains valid for the call;
-        // `times` points to a 2-element array the kernel validates.
-        let rc = unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), times.as_ptr(), 0) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Self::errno(nix::errno::Errno::last()))
-        }
+        utimensat(
+            self.dir(),
+            path,
+            &spec(atime),
+            &spec(mtime),
+            UtimensatFlags::FollowSymlink,
+        )
+        .map_err(Into::into)
     }
 
     /// Common tail for operations that materialize a new directory entry
@@ -369,7 +435,7 @@ impl MetaFs {
         parent: INodeNo,
         name: &OsStr,
     ) -> io::Result<FileAttr> {
-        let mut attr = Self::build_attr(&path)?;
+        let mut attr = self.build_attr(&path)?;
         attr.ino = INodeNo(self.ino_for(parent.0, name));
         self.remember(attr.ino, path, parent);
         self.listings.remove(&parent.0);
@@ -384,16 +450,15 @@ impl MetaFs {
     /// any non-root creator such as the Nix build users creating store paths.
     ///
     /// `lchown` is used so that a symlink itself (not its target) is affected.
-    fn chown_to_request(req: &Request, path: &Path) -> io::Result<()> {
-        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-            .map_err(|_| io::Error::from(ErrorKind::InvalidData))?;
-        // SAFETY: `c_path` is a NUL-terminated C string owned by this scope.
-        let rc = unsafe { libc::lchown(c_path.as_ptr(), req.uid(), req.gid()) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Self::errno(nix::errno::Errno::last()))
-        }
+    fn chown_to_request(&self, req: &Request, path: &Path) -> io::Result<()> {
+        nix::unistd::fchownat(
+            self.dir(),
+            path,
+            Some(Uid::from_raw(req.uid())),
+            Some(Gid::from_raw(req.gid())),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(Into::into)
     }
 
     /// Return the cached, name-sorted listing for a directory inode, building
@@ -430,38 +495,42 @@ impl MetaFs {
             },
         ];
 
-        match fs::read_dir(&dir_path) {
-            Ok(reader) => {
-                for child in reader {
-                    match child {
-                        Ok(child) => {
-                            let child_path = child.path();
-                            let name = child.file_name();
-                            let mut attr = Self::build_attr(&child_path)?;
-                            // Per-path overlay inode, consistent with `lookup`.
-                            attr.ino = INodeNo(self.ino_for(ino.0, &name));
-                            self.remember(attr.ino, child_path, ino);
-                            entries.push(ListingEntry {
-                                name,
-                                ino: attr.ino.0,
-                                kind: attr.kind,
-                                attr,
-                            });
-                        }
-                        Err(e) => {
-                            error!("metafs: read_dir {} entry failed: {e}", dir_path.display());
-                            return Err(e);
-                        }
-                    }
-                }
-            }
+        let mut reader = match Dir::openat(
+            self.dir(),
+            &dir_path,
+            OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(reader) => reader,
             Err(e) => {
                 error!(
                     "metafs: read_dir {} for ino {ino} failed: {e}",
                     dir_path.display()
                 );
-                return Err(e);
+                return Err(e.into());
             }
+        };
+
+        for child in reader.iter() {
+            let child = match child {
+                Ok(child) => child,
+                Err(e) => {
+                    error!("metafs: read_dir {} entry failed: {e}", dir_path.display());
+                    return Err(e.into());
+                }
+            };
+            let name = OsStr::from_bytes(child.file_name().to_bytes()).to_os_string();
+            let child_path = Self::join(&dir_path, &name);
+            let mut attr = self.build_attr(&child_path)?;
+            // Per-path overlay inode, consistent with `lookup`.
+            attr.ino = INodeNo(self.ino_for(ino.0, &name));
+            self.remember(attr.ino, child_path, ino);
+            entries.push(ListingEntry {
+                name,
+                ino: attr.ino.0,
+                kind: attr.kind,
+                attr,
+            });
         }
 
         debug!(
@@ -500,8 +569,8 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let path = parent_path.join(name);
-        match Self::build_attr(&path) {
+        let path = Self::join(&parent_path, name);
+        match self.build_attr(&path) {
             Ok(mut attr) => {
                 // Assign the per-path overlay inode, never the backing ino.
                 attr.ino = INodeNo(self.ino_for(parent.0, name));
@@ -544,24 +613,34 @@ impl Filesystem for MetaFs {
         // Apply attribute changes to the backing file; this is a genuine
         // read-write pass-through.
         if let Some(mode) = mode {
-            let perms = fs::Permissions::from_mode(mode & 0o7777);
-            if let Err(e) = fs::set_permissions(&path, perms) {
+            if let Err(e) = fchmodat(
+                self.dir(),
+                &path,
+                Mode::from_bits_truncate(mode & 0o7777),
+                FchmodatFlags::FollowSymlink,
+            ) {
                 error!("metafs: chmod {} failed: {e}", path.display());
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
                 return;
             }
         }
         if uid.is_some() || gid.is_some() {
-            let u = uid.map(nix::unistd::Uid::from_raw);
-            let g = gid.map(nix::unistd::Gid::from_raw);
-            if let Err(e) = nix::unistd::chown(&path, u, g) {
+            let owner = uid.map(Uid::from_raw);
+            let group = gid.map(Gid::from_raw);
+            if let Err(e) = nix::unistd::fchownat(
+                self.dir(),
+                &path,
+                owner,
+                group,
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            ) {
                 error!("metafs: chown {} failed: {e}", path.display());
-                reply.error(Errno::from_i32(e as i32));
+                reply.error(Self::errno(e).into());
                 return;
             }
         }
         if let Some(size) = size {
-            match File::options().write(true).open(&path) {
+            match openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).map(File::from) {
                 Ok(f) => {
                     if let Err(e) = f.set_len(size) {
                         error!("metafs: truncate {} failed: {e}", path.display());
@@ -571,13 +650,13 @@ impl Filesystem for MetaFs {
                 }
                 Err(e) => {
                     error!("metafs: truncate open {} failed: {e}", path.display());
-                    reply.error(e.into());
+                    reply.error(Self::errno(e).into());
                     return;
                 }
             }
         }
         if (atime.is_some() || mtime.is_some())
-            && let Err(e) = Self::set_times(
+            && let Err(e) = self.set_times(
                 &path,
                 atime.unwrap_or(TimeOrNow::Now),
                 mtime.unwrap_or(TimeOrNow::Now),
@@ -587,7 +666,7 @@ impl Filesystem for MetaFs {
             reply.error(e.into());
             return;
         }
-        match Self::build_attr(&path) {
+        match self.build_attr(&path) {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e.into()),
         }
@@ -598,9 +677,9 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        match fs::read_link(&path) {
+        match readlinkat(self.dir(), &path) {
             Ok(target) => reply.data(target.as_os_str().as_encoded_bytes()),
-            Err(e) => reply.error(e.into()),
+            Err(e) => reply.error(Self::errno(e).into()),
         }
     }
 
@@ -618,30 +697,24 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let path = parent_path.join(name);
+        let path = Self::join(&parent_path, name);
         let mode = mode & 0o7777 & !umask;
         let kind = mode & libc::S_IFMT;
         let result: io::Result<()> = match kind {
-            libc::S_IFREG => File::options()
-                .create_new(true)
-                .write(true)
-                .open(&path)
-                .map(|_| ()),
-            libc::S_IFIFO => std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-                .map_or_else(
-                    |_| Err(ErrorKind::InvalidData.into()),
-                    |c_path| {
-                        // SAFETY: `c_path` is NUL-terminated; mode is a valid file type.
-                        let rc = unsafe {
-                            libc::mkfifo(c_path.as_ptr(), (mode | libc::S_IFIFO) as libc::mode_t)
-                        };
-                        if rc == 0 {
-                            Ok(())
-                        } else {
-                            Err(io::Error::from_raw_os_error(nix::errno::Errno::last_raw()))
-                        }
-                    },
-                ),
+            libc::S_IFREG => openat(
+                self.dir(),
+                &path,
+                OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY,
+                Mode::from_bits_truncate(mode),
+            )
+            .map(drop)
+            .map_err(Into::into),
+            libc::S_IFIFO => mkfifoat(
+                self.dir(),
+                &path,
+                Mode::from_bits_truncate(mode | libc::S_IFIFO),
+            )
+            .map_err(Into::into),
             libc::S_IFCHR | libc::S_IFBLK | libc::S_IFSOCK => {
                 let flag = match kind {
                     libc::S_IFCHR => nix::sys::stat::SFlag::S_IFCHR,
@@ -652,24 +725,28 @@ impl Filesystem for MetaFs {
                 // before handing them to mknod.
                 let major = ((rdev >> 8) & 0xfff) as libc::c_uint;
                 let minor = ((rdev & 0xff) | ((rdev >> 12) & 0xfff00)) as libc::c_uint;
-                nix::sys::stat::mknod(
+                mknodat(
+                    self.dir(),
                     &path,
                     flag,
-                    nix::sys::stat::Mode::from_bits_truncate(mode as nix::sys::stat::mode_t),
+                    Mode::from_bits_truncate(mode),
                     libc::makedev(major, minor),
                 )
-                .map_err(Self::errno)
+                .map_err(Into::into)
             }
             _ => Err(ErrorKind::Unsupported.into()),
         };
         match result.and_then(|()| {
-            Self::chown_to_request(req, &path)?;
+            self.chown_to_request(req, &path)?;
             self.attr_after_create(path, parent, name)
         }) {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => {
                 if kind == libc::S_IFREG {
-                    log::debug!("metafs: mknod {}: {e}", parent_path.join(name).display());
+                    log::debug!(
+                        "metafs: mknod {}: {e}",
+                        Self::join(&parent_path, name).display()
+                    );
                 }
                 reply.error(e.into());
             }
@@ -689,16 +766,13 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let path = parent_path.join(name);
-        let result = nix::unistd::mkdir(
-            &path,
-            nix::sys::stat::Mode::from_bits_truncate(mode & !umask),
-        )
-        .map_err(Self::errno)
-        .and_then(|()| {
-            Self::chown_to_request(req, &path)?;
-            self.attr_after_create(path, parent, name)
-        });
+        let path = Self::join(&parent_path, name);
+        let result = mkdirat(self.dir(), &path, Mode::from_bits_truncate(mode & !umask))
+            .map_err(io::Error::from)
+            .and_then(|()| {
+                self.chown_to_request(req, &path)?;
+                self.attr_after_create(path, parent, name)
+            });
         match result {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e.into()),
@@ -710,7 +784,11 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        match fs::remove_file(parent_path.join(name)) {
+        match unlinkat(
+            self.dir(),
+            &Self::join(&parent_path, name),
+            UnlinkatFlags::NoRemoveDir,
+        ) {
             Ok(()) => {
                 self.listings.remove(&parent.0);
                 self.forget_path(parent, name);
@@ -722,7 +800,7 @@ impl Filesystem for MetaFs {
                     parent_path.display(),
                     name.to_string_lossy()
                 );
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
             }
         }
     }
@@ -732,7 +810,11 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        match fs::remove_dir(parent_path.join(name)) {
+        match unlinkat(
+            self.dir(),
+            &Self::join(&parent_path, name),
+            UnlinkatFlags::RemoveDir,
+        ) {
             Ok(()) => {
                 self.listings.remove(&parent.0);
                 self.forget_path(parent, name);
@@ -744,7 +826,7 @@ impl Filesystem for MetaFs {
                     parent_path.display(),
                     name.to_string_lossy()
                 );
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
             }
         }
     }
@@ -761,11 +843,13 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let path = parent_path.join(link_name);
-        let result = symlink(target, &path).and_then(|()| {
-            Self::chown_to_request(req, &path)?;
-            self.attr_after_create(path, parent, link_name)
-        });
+        let path = Self::join(&parent_path, link_name);
+        let result = symlinkat(target, self.dir(), &path)
+            .map_err(io::Error::from)
+            .and_then(|()| {
+                self.chown_to_request(req, &path)?;
+                self.attr_after_create(path, parent, link_name)
+            });
         match result {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e.into()),
@@ -789,8 +873,8 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let from = parent_path.join(name);
-        let to = new_parent_path.join(newname);
+        let from = Self::join(&parent_path, name);
+        let to = Self::join(&new_parent_path, newname);
         // The moved object keeps its synthetic overlay inode; claim the new
         // name under the *same* inode so its xattrs (and label) move with it.
         let moved_ino = self
@@ -804,7 +888,7 @@ impl Filesystem for MetaFs {
             .get(&newparent.0)
             .and_then(|m| m.get(newname).map(|v| *v))
             .filter(|ino| Some(*ino) != moved_ino);
-        match fs::rename(&from, &to) {
+        match renameat(self.dir(), &from, self.dir(), &to) {
             Ok(()) => {
                 if let Some(ino) = moved_ino {
                     if let Some(mut node) = self.inodes.get_mut(&ino) {
@@ -820,8 +904,9 @@ impl Filesystem for MetaFs {
                     //
                     // Only a directory rename can move descendants; skip the
                     // scan for the common case of a file being renamed.
-                    if fs::symlink_metadata(&to)
-                        .map(|m| m.is_dir())
+                    if self
+                        .build_attr(&to)
+                        .map(|attr| attr.kind == FileType::Directory)
                         .unwrap_or(false)
                     {
                         for mut entry in self.inodes.iter_mut() {
@@ -865,7 +950,7 @@ impl Filesystem for MetaFs {
                     from.display(),
                     to.display()
                 );
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
             }
         }
     }
@@ -884,10 +969,11 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let path = new_parent_path.join(newname);
+        let path = Self::join(&new_parent_path, newname);
         // A hard link shares *content* with the source object, but gets its
         // own synthetic overlay inode so it can carry an independent label.
-        let result = fs::hard_link(&old_path, &path)
+        let result = linkat(self.dir(), &old_path, self.dir(), &path, AtFlags::empty())
+            .map_err(io::Error::from)
             .and_then(|()| self.attr_after_create(path, newparent, newname));
         match result {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
@@ -919,16 +1005,16 @@ impl Filesystem for MetaFs {
         // this exact descriptor, and a read-only fd cannot serve forwarded
         // writes.
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
-        let mut options = File::options();
-        options.read(true);
-        if write {
-            options.write(true);
-        }
-        let file = match options.open(&path) {
+        let oflag = if write {
+            OFlag::O_RDWR
+        } else {
+            OFlag::O_RDONLY
+        };
+        let file = match openat(self.dir(), &path, oflag, Mode::empty()).map(File::from) {
             Ok(file) => file,
             Err(e) => {
                 error!("metafs: open {} failed: {e}", path.display());
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
                 return;
             }
         };
@@ -976,11 +1062,11 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let file = match File::options().write(true).open(&path) {
+        let file = match openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).map(File::from) {
             Ok(file) => file,
             Err(e) => {
                 error!("metafs: write open {} failed: {e}", path.display());
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
                 return;
             }
         };
@@ -1231,16 +1317,17 @@ impl Filesystem for MetaFs {
             return;
         };
         let flags = nix::unistd::AccessFlags::from_bits_truncate(mask.bits());
-        if let Err(e) = nix::unistd::access(&path, flags) {
-            match &e {
-                nix::errno::Errno::ENOENT => debug!("metafs: access {}: {e}", path.display()),
-                _ => error!(
+        if let Err(e) = faccessat(self.dir(), &path, flags, AtFlags::empty()) {
+            if e == nix::errno::Errno::ENOENT {
+                debug!("metafs: access {}: {e}", path.display());
+            } else {
+                error!(
                     "metafs: access {} mask={} failed: {e}",
                     path.display(),
                     mask
-                ),
+                );
             }
-            reply.error(Errno::from_i32(e as i32));
+            reply.error(Self::errno(e).into());
         } else {
             reply.ok();
         }
@@ -1260,40 +1347,51 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let path = parent_path.join(name);
+        let path = Self::join(&parent_path, name);
         let write = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
-        let mut options = File::options();
-        options.read(true);
-        if write {
-            options.write(true);
-        }
-        let file = match options.create(true).open(&path) {
+        let oflag = if write {
+            OFlag::O_RDWR
+        } else {
+            OFlag::O_RDONLY
+        };
+        let file = match openat(
+            self.dir(),
+            &path,
+            oflag | OFlag::O_CREAT,
+            Mode::from_bits_truncate(mode & !umask),
+        )
+        .map(File::from)
+        {
             Ok(file) => file,
             Err(e) => {
                 error!("metafs: create {} failed: {e}", path.display());
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
                 return;
             }
         };
         // Honour the requested mode (FUSE passes the caller's umask).
-        let perms = fs::Permissions::from_mode(mode & 0o7777 & !umask);
-        if let Err(e) = fs::set_permissions(&path, perms) {
+        if let Err(e) = fchmodat(
+            self.dir(),
+            &path,
+            Mode::from_bits_truncate(mode & 0o7777 & !umask),
+            FchmodatFlags::FollowSymlink,
+        ) {
             debug!("metafs: create chmod {}: {e}", path.display());
         }
-        if let Err(e) = Self::chown_to_request(req, &path) {
+        if let Err(e) = self.chown_to_request(req, &path) {
             error!("metafs: create chown {} failed: {e}", path.display());
             reply.error(e.into());
             return;
         }
-        let md = match file.metadata() {
-            Ok(md) => md,
+        let st = match fstat(&file) {
+            Ok(st) => st,
             Err(e) => {
                 error!("metafs: create stat {} failed: {e}", path.display());
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
                 return;
             }
         };
-        let mut attr = match Self::file_attr_from_md(&md) {
+        let mut attr = match FileAttr::from_stat(&st) {
             Ok(attr) => attr,
             Err(e) => {
                 error!("metafs: create stat {} failed: {e}", path.display());
@@ -1350,28 +1448,23 @@ impl Filesystem for MetaFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let file = match File::options().write(true).open(&path) {
+        let file = match openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).map(File::from) {
             Ok(file) => file,
             Err(e) => {
                 error!("metafs: fallocate open {} failed: {e}", path.display());
-                reply.error(e.into());
+                reply.error(Self::errno(e).into());
                 return;
             }
         };
-        // SAFETY: `file` is a valid writable fd; the offset/length/mode are
-        // directly forwarded from the caller.
-        let rc = unsafe {
-            libc::fallocate(
-                file.as_raw_fd(),
-                mode,
-                i64::try_from(offset).unwrap_or(i64::MAX),
-                i64::try_from(length).unwrap_or(i64::MAX),
-            )
-        };
-        if rc == 0 {
-            reply.ok();
-        } else {
-            reply.error(Errno::from_i32(nix::errno::Errno::last_raw()));
+        let flags = nix::fcntl::FallocateFlags::from_bits_truncate(mode);
+        match nix::fcntl::fallocate(
+            &file,
+            flags,
+            libc::off_t::try_from(offset).unwrap_or(libc::off_t::MAX),
+            libc::off_t::try_from(length).unwrap_or(libc::off_t::MAX),
+        ) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(Self::errno(e).into()),
         }
     }
 

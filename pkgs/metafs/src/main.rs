@@ -14,7 +14,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc;
 
 use clap::Parser;
 use fuser::{Config, MountOption, Session, SessionACL};
@@ -213,9 +215,12 @@ fn session_config(
     // options can still request `allow_root` explicitly.
     config.acl = SessionACL::All;
 
+    // Handlers whose path crosses a sandbox chroot's store bind block on a
+    // nested request of their own, so the pool has to leave room for nesting
+    // even on a single-CPU machine — `available_parallelism` reports 1 there.
     let threads = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
-        .min(16);
+        .clamp(2, 16);
     config.n_threads = Some(threads);
     #[cfg(target_os = "linux")]
     {
@@ -351,17 +356,106 @@ nix::ioctl_none!(
     3
 );
 
+/// Namespace the daemon was started in, kept so the mount can be taken down in
+/// it again when the session ends.
+///
+/// The mount has to live in that namespace so everyone else sees it, but the
+/// serving thread must not stay there: the store root it resolves from is the
+/// mountpoint, so any path that descends traverses the mount and comes back as a
+/// request to this same daemon. Stepping into a private copy with the mount left
+/// out (taken before the mount is made) gives the view the store had *before*
+/// mounting, i.e. the plain backing.
+struct StartNamespace(File);
+
+impl StartNamespace {
+    fn open() -> io::Result<Self> {
+        Ok(Self(File::open("/proc/self/ns/mnt")?))
+    }
+
+    /// Slave copy of the namespace in the calling thread, with the backing bound
+    /// onto `/nix/store`.
+    ///
+    /// Slave rather than private: mounts made in the start namespace afterwards
+    /// have to reach us. One of them is the mount itself (detached from this
+    /// copy as soon as it is there, see [`Self::drop_own_mount`]), but a sandbox
+    /// build also binds the store into its chroot in the *caller's* namespace
+    /// and Nix canonicalises build output through `<drv>.chroot/root/nix/store`,
+    /// so those binds have to arrive too.
+    ///
+    /// The copy keeps the root it was taken from — in the initrd that is the
+    /// initrd root, where `/nix/store` is the initrd's own store and the backing
+    /// sits at `/sysroot/nix/store`. Symlink targets in the store are absolute
+    /// (`manifest.nix -> /nix/store/…`), so `/nix/store` has to lead to the
+    /// backing in here as well, or following them fails with `ENOENT`. Our own
+    /// busy mount being a slave keeps the bind local.
+    fn isolate(&self, backing: &Path) -> io::Result<()> {
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNS).map_err(errno)?;
+        nix::mount::mount(
+            None::<&str>,
+            "/",
+            None::<&str>,
+            nix::mount::MsFlags::MS_REC | nix::mount::MsFlags::MS_SLAVE,
+            None::<&str>,
+        )
+        .map_err(errno)?;
+        if backing != Path::new("/nix/store")
+            && let Err(e) = nix::mount::mount(
+                Some(backing),
+                "/nix/store",
+                None::<&str>,
+                nix::mount::MsFlags::MS_BIND,
+                None::<&str>,
+            )
+        {
+            log::warn!("metafs: binding the backing onto /nix/store failed: {e}");
+        }
+        Ok(())
+    }
+
+    /// Drop this copy's view of the mount, once it has arrived by propagation.
+    /// The start namespace keeps it; only the view goes, so the superblock and
+    /// the connection stay alive.
+    fn drop_own_mount(mountpoint: &Path) {
+        if let Err(e) = nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH) {
+            log::warn!("metafs: detaching the own mount failed: {e}");
+        }
+    }
+
+    fn reenter(&self) -> io::Result<()> {
+        nix::sched::setns(&self.0, nix::sched::CloneFlags::CLONE_NEWNS).map_err(errno)
+    }
+}
+
+/// Detach `mountpoint` in the start namespace, tolerating the initrd path move.
+fn detach(mountpoint: &Path) {
+    if nix::mount::umount2(mountpoint, nix::mount::MntFlags::MNT_DETACH).is_ok() {
+        return;
+    }
+    if let Ok(host_path) = mountpoint.strip_prefix("/sysroot") {
+        let _ = nix::mount::umount2(host_path, nix::mount::MntFlags::MNT_DETACH);
+    }
+}
+
 /// Create a session and serve until unmounted.
 ///
-/// With `--seclabel`, the `SELinux` policy declares fuse `fs_use_xattr`, so the
-/// kernel probes `security.selinux` on the root inode synchronously inside
-/// `mount(2)` (`sb_check_xattr_support`). That probe must be answered by the
-/// daemon, but a daemon blocked inside its own `mount()` can never answer it.
-/// We therefore start the request loop in a helper thread via
-/// [`Session::from_fd`] (which never mounts) and perform `mount(2)` from the
-/// calling thread, so every mount-time request is serviced the moment it is
-/// queued. `before_serve` (e.g. the daemonized readiness handshake) runs once
-/// the filesystem is attached.
+/// The `SELinux` policy declares fuse `fs_use_xattr`, so the kernel probes
+/// `security.selinux` on the root inode synchronously inside `mount(2)`
+/// (`sb_check_xattr_support`). That probe must be answered by the daemon, but a
+/// daemon blocked inside its own `mount()` can never answer it. The request loop
+/// therefore runs in a helper thread (via [`Session::from_fd`], which never
+/// mounts) while the calling thread performs `mount(2)`.
+///
+/// The helper thread also leaves the mount namespace first: the mount has to
+/// live in the namespace the daemon was started in so everybody else sees it,
+/// but the daemon itself must not, because the store root it resolves from is
+/// the mountpoint — a path that descends traverses the mount and comes back as a
+/// request to this very daemon. Working in a private copy lets the mount be made
+/// in the start namespace afterwards, while the descriptor is re-opened inside
+/// the copy (`MetaFs::reopen`), so the resolution only ever reaches the backing.
+/// The thread signals once that is done, and the caller mounts then. On the way
+/// out the thread returns to the start namespace to detach the mount there.
+/// `before_serve` (e.g. the daemonized readiness handshake) runs once the
+/// filesystem is attached.
 fn serve_filesystem(
     fs: MetaFs,
     mountpoint: &Path,
@@ -369,40 +463,73 @@ fn serve_filesystem(
     seclabel: bool,
     before_serve: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if !seclabel {
-        // fuser's own mount path, untouched for non-SELinux use (e.g. the
-        // plain metafs VM test): no policy probe is issued, so no deadlock.
-        let session = Session::new(fs, mountpoint, config)?;
-        log::info!("metafs: mounted at {}, serving", mountpoint.display());
-        return before_serve().and_then(|()| session.run());
-    }
-
     let fuse = std::fs::File::options()
         .read(true)
         .write(true)
         .open("/dev/fuse")
         .map_err(|e| io::Error::new(e.kind(), format!("open /dev/fuse: {e}")))?;
-    // The session thread below reads INIT immediately after being spawned, so
-    // it can win the race against `mount(2)`. Without sync-init that read
-    // fails with EPERM, closes the descriptor, and the ensuing `mount(2)`
-    // dies with EBADF. The ioctl makes the read block until the connection is
-    // attached, removing the race. Best effort: kernels before 6.18 lack it
-    // and keep the previous (flaky) behavior.
+    // The session thread reads INIT immediately after being spawned, so it can
+    // win the race against `mount(2)`. Without sync-init that read fails with
+    // EPERM, closes the descriptor, and the ensuing `mount(2)` dies with EBADF.
+    // The ioctl makes the read block until the connection is attached, removing
+    // the race. Best effort: kernels before 6.18 lack it and keep the previous
+    // (flaky) behavior.
     // SAFETY: `fuse` is a freshly opened /dev/fuse descriptor and the ioctl
     // takes no argument.
     let _ = unsafe { fuse_dev_ioc_sync_init(fuse.as_raw_fd()) };
-    let data = fuse_mount_data(fuse.as_raw_fd(), mountpoint, "seclabel")?;
+    let data = fuse_mount_data(
+        fuse.as_raw_fd(),
+        mountpoint,
+        if seclabel { "seclabel" } else { "" },
+    )?;
     let target = mountpoint.to_path_buf();
     let config = config.clone();
+    let start = Arc::new(StartNamespace::open()?);
+    let thread_start = Arc::clone(&start);
+    let (ready_tx, ready_rx) = mpsc::channel::<io::Result<()>>();
+    let (mounted_tx, mounted_rx) = mpsc::channel::<()>();
 
     let handle = std::thread::spawn(move || -> io::Result<()> {
+        if let Err(e) = thread_start.isolate(&target) {
+            let _ = ready_tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+            return Err(e);
+        }
+        let mut fs = fs;
+        if let Err(e) = fs.reopen() {
+            let _ = ready_tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+            return Err(e);
+        }
+        let _ = ready_tx.send(Ok(()));
+
         let session = Session::from_fd(fs, fuse.into(), config.acl, config.clone())?;
+        // The mount must stay attached until the mount-time probe has been
+        // served, so a helper waits for it and then drops this copy: from then
+        // on the backing resolution walks the plain filesystem instead of this
+        // daemon's own mount. In the brief window before that the pool's nesting
+        // headroom covers the probe.
+        let detacher = {
+            let target = target.clone();
+            std::thread::spawn(move || {
+                if mounted_rx.recv().is_ok() {
+                    StartNamespace::drop_own_mount(&target);
+                }
+            })
+        };
         let result = session.run();
-        // `from_fd` does not unmount on drop; detach so the mount never leaks
-        // (best effort — the caller may have already unmounted).
-        let _ = nix::mount::umount2(&target, nix::mount::MntFlags::MNT_DETACH);
+        // `from_fd` does not unmount on drop; detach in the start namespace so
+        // the mount never leaks (best effort — the caller may have unmounted).
+        if thread_start.reenter().is_ok() {
+            detach(&target);
+        }
+        let _ = detacher.join();
         result
     });
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err(io::Error::other("mount setup thread lost")),
+    }
 
     let flags = nix::mount::MsFlags::MS_NOSUID | nix::mount::MsFlags::MS_NODEV;
     nix::mount::mount(
@@ -414,6 +541,7 @@ fn serve_filesystem(
     )
     .map_err(errno)?;
     log::info!("metafs: mounted {} data={data}", mountpoint.display());
+    let _ = mounted_tx.send(());
 
     before_serve()?;
     handle.join().unwrap_or(Ok(()))

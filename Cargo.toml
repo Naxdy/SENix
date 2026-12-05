@@ -20,9 +20,11 @@ libc = "0.2"
 log = "0.4"
 mimalloc = { version = "0.1.52", features = ["override"] }
 nix = { version = "0.31", features = [
+  "dir",
   "fs",
   "feature",
   "process",
+  "sched",
   "socket",
   "term",
 ] }
