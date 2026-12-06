@@ -9,10 +9,11 @@
 //! attach *different* labels to two hard-linked store paths.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Keys;
 use std::ffi::{OsStr, OsString};
 
 use dashmap::DashMap;
-
+use dashmap::mapref::one::Ref;
 /// Requested creation of a new attribute (`setxattr(2)` without `XATTR_REPLACE`).
 pub const SETXATTR_CREATE: i32 = libc::XATTR_CREATE;
 /// Requested replacement of an existing attribute (`setxattr(2)` without `XATTR_CREATE`).
@@ -37,6 +38,41 @@ pub enum SetError {
 #[derive(Default)]
 pub struct XattrStore {
     by_inode: DashMap<u64, BTreeMap<OsString, Vec<u8>>>,
+}
+
+/// Iterator over one inode's attribute names.
+///
+/// Holds the `DashMap` guard, so names can be borrowed instead of cloned. The
+/// `Keys` cursor points into the guarded map; `DashMap` values are heap-allocated
+/// and the guard keeps the shard read-locked, so the target does not move.
+#[derive(Debug)]
+pub struct List<'a> {
+    keys: Option<Keys<'a, OsString, Vec<u8>>>,
+    _guard: Option<Ref<'a, u64, BTreeMap<OsString, Vec<u8>>>>,
+}
+
+impl<'a> List<'a> {
+    fn new(guard: Option<Ref<'a, u64, BTreeMap<OsString, Vec<u8>>>>) -> Self {
+        let keys = guard.as_ref().map(|mapref| {
+            let ptr = std::ptr::from_ref(&**mapref);
+            // SAFETY: `mapref` borrows the map for `'a`; the guard keeps it
+            // alive and read-locked for as long as `keys` exists.
+            let map: &'a BTreeMap<OsString, Vec<u8>> = unsafe { &*ptr };
+            map.keys()
+        });
+        Self {
+            keys,
+            _guard: guard,
+        }
+    }
+}
+
+impl<'a> Iterator for List<'a> {
+    type Item = &'a OsStr;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.keys.as_mut()?.next().map(OsString::as_os_str)
+    }
 }
 
 impl XattrStore {
@@ -89,12 +125,13 @@ impl XattrStore {
             .and_then(|attrs| attrs.get(name).cloned())
     }
 
-    /// Return the names of all attributes stored for `ino`, sorted by name.
+    /// Iterate the names of all attributes stored for `ino`, sorted by name.
+    ///
+    /// Names are borrowed from the store; no list buffer or per-name copy is
+    /// made.
     #[must_use]
-    pub fn list(&self, ino: u64) -> Vec<OsString> {
-        self.by_inode
-            .get(&ino)
-            .map_or_else(Vec::new, |attrs| attrs.keys().cloned().collect())
+    pub fn list(&self, ino: u64) -> List<'_> {
+        List::new(self.by_inode.get(&ino))
     }
 
     /// Remove the attribute `name` from `ino`.
@@ -205,11 +242,14 @@ mod tests {
             .set(8, name("user.apple"), b"other".to_vec(), 0)
             .unwrap();
         assert_eq!(
-            store.list(7),
+            store.list(7).map(OsString::from).collect::<Vec<_>>(),
             vec![name("user.apple"), name("user.mango"), name("user.zebra")]
         );
-        assert_eq!(store.list(8), vec![name("user.apple")]);
-        assert_eq!(store.list(9), Vec::<OsString>::new());
+        assert_eq!(
+            store.list(8).map(OsString::from).collect::<Vec<_>>(),
+            vec![name("user.apple")]
+        );
+        assert_eq!(store.list(9).count(), 0);
     }
 
     #[test]
@@ -218,7 +258,7 @@ mod tests {
         store.set(7, name("user.a"), b"1".to_vec(), 0).unwrap();
         store.set(7, name("user.b"), b"2".to_vec(), 0).unwrap();
         store.forget(7);
-        assert!(store.list(7).is_empty());
+        assert_eq!(store.list(7).count(), 0);
         assert_eq!(store.get(7, name("user.a").as_os_str()), None);
     }
 
@@ -229,7 +269,10 @@ mod tests {
         let bytes = vec![0u8, 159, 146, 150, 0xff];
         store.set(7, weird.clone(), bytes.clone(), 0).unwrap();
         assert_eq!(store.get(7, weird.as_os_str()), Some(bytes));
-        assert_eq!(store.list(7), vec![weird]);
+        assert_eq!(
+            store.list(7).map(OsString::from).collect::<Vec<_>>(),
+            vec![weird]
+        );
     }
 
     #[test]
@@ -278,12 +321,15 @@ mod tests {
             t.join().unwrap();
         }
 
-        let names = store.list(42);
+        let names: Vec<_> = store.list(42).map(OsString::from).collect();
         assert_eq!(names.len(), 8);
         for t in 0..8 {
             let key = name(&format!("user.attr{t}"));
             assert!(store.get(42, key.as_os_str()).is_some());
         }
-        assert_eq!(store.list(43), vec![name("user.shared")]);
+        assert_eq!(
+            store.list(43).map(OsString::from).collect::<Vec<_>>(),
+            vec![name("user.shared")]
+        );
     }
 }

@@ -167,8 +167,7 @@ impl Parsed {
                 file.statements.statements().len(),
                 file.module
                     .as_ref()
-                    .map(|module| format!(", module {}", module.name))
-                    .unwrap_or_default()
+                    .map_or_default(|module| format!(", module {}", module.name))
             ),
             Self::If(file) => format!("{} macros", file.declarations.len()),
             Self::Fc(file) => format!("{} items", file.items().len()),

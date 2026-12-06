@@ -22,47 +22,57 @@
 //! Nix daemon can simply remount the store read-write inside its own private
 //! mount namespace while every other process still sees a read-only overlay.
 
+pub mod async_fs;
+pub mod uring;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use dashmap::DashMap;
 use fuser::{
-    AccessFlags, BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-    Generation, INodeNo, InitFlags, IoctlFlags, KernelConfig, LockOwner, OpenAccMode, OpenFlags,
-    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
-    ReplyEntry, ReplyIoctl, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
+    AccessFlags, BsdFileFlags, Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation,
+    INodeNo, InitFlags, IoctlFlags, LockOwner, OpenAccMode, OpenFlags, RenameFlags, TimeOrNow,
     WriteFlags,
 };
+use futures::future::join_all;
 use log::{debug, error};
-use nix::dir::Dir;
-use nix::fcntl::{AtFlags, OFlag, openat, readlinkat, renameat};
-use nix::sys::stat::{
-    FchmodatFlags, FileStat, Mode, UtimensatFlags, fchmodat, fstat, fstatat, mkdirat, mknodat,
-    utimensat,
-};
+use nix::dir::{Dir, Type};
+use nix::fcntl::{AtFlags, OFlag};
+use nix::sys::stat::{FchmodatFlags, FileStat, Mode, UtimensatFlags};
 use nix::sys::time::TimeSpec;
-use nix::unistd::{Gid, Uid, UnlinkatFlags, faccessat, linkat, mkfifoat, symlinkat, unlinkat};
+use nix::unistd::{Gid, Uid, UnlinkatFlags};
 use std::time::UNIX_EPOCH;
 
+use self::async_fs::{
+    AsyncFs, DirEntListBuilder, DirEntPlusListBuilder, RequestContext, ResponseAttr,
+    ResponseCreate, ResponseData, ResponseEmpty, ResponseEntry, ResponseInit, ResponseIoctl,
+    ResponseOpen, ResponseStatfs, ResponseWrite, ResponseXattr, Result,
+};
 use crate::xattrs::{SetError, XattrStore};
 
 /// How long the kernel may cache lookups and attributes.
 const TTL: Duration = Duration::from_secs(1);
 
+/// Maximum entries an attribute batch resolves before the reply is replayed.
+const LISTING_BATCH: usize = 64;
+
 /// A single entry of a cached directory listing.
+///
+/// `kind` is filled from `d_type` when the backing filesystem reports it;
+/// `attr` and an unknown `kind` are resolved lazily in batches by readdirplus
+/// (or by plain readdir for an unknown kind only).
 struct ListingEntry {
-    name: std::ffi::OsString,
+    name: OsString,
     ino: u64,
-    kind: FileType,
-    attr: FileAttr,
+    kind: OnceLock<FileType>,
+    attr: OnceLock<FileAttr>,
 }
 
 /// Bookkeeping for one inode known to the kernel.
@@ -110,10 +120,9 @@ pub struct MetaFs {
     /// of `inodes`). Keeps the synthetic id stable across lookup, readdir and
     /// stat so the kernel never sees a path change identity.
     path_inos: DashMap<u64, DashMap<OsString, u64>>,
-    /// Overlay inode -> the kernel passthrough backing ID, kept alive for the
-    /// lifetime of the process. Only one backing ID may be handed to the
-    /// kernel per inode, and it must stay alive for as long as any open
-    /// handle exists, so we never drop it.
+    /// Overlay inode -> kernel passthrough backing. The kernel refuses a
+    /// different backing for an inode that already has one, so each inode
+    /// keeps a single registration for the process lifetime.
     backings: DashMap<u64, Arc<fuser::BackingId>>,
     /// Cached, name-sorted directory listings. The cache is invalidated by
     /// every structural mutation (create, unlink, rename, ...), since the
@@ -182,6 +191,9 @@ impl MetaFs {
     /// namespace before it starts (see `main.rs`) so its own resolution cannot
     /// reach the mount; the descriptor has to be taken again afterwards, or it
     /// keeps resolving in the namespace the mount lives in.
+    ///
+    /// # Errors
+    /// Propagates a failure to reopen the backing root.
     pub fn reopen(&mut self) -> io::Result<()> {
         let source_fd = File::open(&self.source)?;
         nix::unistd::fchdir(&source_fd).map_err(|e| io::Error::from_raw_os_error(e as i32))?;
@@ -295,10 +307,10 @@ impl MetaFs {
             .map(|e| (*e.key(), e.value().path.clone(), e.value().parent))
             .collect();
         for (ino, path, parent) in victims {
-            if let Some(name) = path.file_name() {
-                if let Some(map) = self.path_inos.get(&parent) {
-                    map.remove(name);
-                }
+            if let Some(name) = path.file_name()
+                && let Some(map) = self.path_inos.get(&parent)
+            {
+                map.remove(name);
             }
             self.inodes.remove(&ino);
         }
@@ -308,7 +320,7 @@ impl MetaFs {
     ///
     /// Overlay inode numbers are minted per path, so a name that is removed and
     /// later created again must receive a *fresh* inode. Reusing the removed
-    /// one would carry its in-memory attributes — most importantly an SELinux
+    /// one would carry its in-memory attributes — most importantly an `SELinux`
     /// label — onto unrelated new content.
     ///
     /// Only the name -> inode mapping is dropped: the inode itself (and its
@@ -343,15 +355,17 @@ impl MetaFs {
 
     /// Build the `FileAttr` equivalent of `lstat(2)` on `path`, resolved from
     /// the backing descriptor.
-    fn build_attr(&self, path: &Path) -> io::Result<FileAttr> {
-        let st = fstatat(self.dir(), path, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| {
-            if e == nix::errno::Errno::ENOENT {
-                debug!("metafs: backing lstat {}: {e}", path.display());
-            } else {
-                error!("metafs: backing lstat {} failed: {e}", path.display());
-            }
-            io::Error::from(e)
-        })?;
+    async fn build_attr(&self, path: &Path) -> io::Result<FileAttr> {
+        let st = uring::fstatat(self.dir(), path, AtFlags::AT_SYMLINK_NOFOLLOW)
+            .await
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ENOENT) {
+                    debug!("metafs: backing lstat {}: {e}", path.display());
+                } else {
+                    error!("metafs: backing lstat {} failed: {e}", path.display());
+                }
+                e
+            })?;
         let attr = FileAttr::from_stat(&st)?;
         if attr.kind == FileType::RegularFile && attr.perm & 0o111 == 0 {
             log::debug!(
@@ -369,13 +383,13 @@ impl MetaFs {
     /// The root is read through the pre-opened backing descriptor (fstat), so
     /// this yields the real directory attributes even when the overlay is
     /// stacked directly on top of its own source.
-    fn build_attr_for(&self, ino: INodeNo) -> io::Result<FileAttr> {
+    async fn build_attr_for(&self, ino: INodeNo) -> io::Result<FileAttr> {
         if ino == INodeNo::ROOT {
-            let mut attr = match fstatat(self.dir(), Path::new("."), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            let mut attr = match uring::fstat(self.dir()).await {
                 Ok(st) => FileAttr::from_stat(&st),
                 Err(e) => {
                     error!("metafs: fstat of the backing root failed: {e}");
-                    return Err(e.into());
+                    return Err(e);
                 }
             }?;
             attr.ino = INodeNo::ROOT;
@@ -385,23 +399,18 @@ impl MetaFs {
             error!("metafs: no path for inode {ino}");
             io::Error::new(ErrorKind::NotFound, format!("no path for inode {ino}"))
         })?;
-        let mut attr = self.build_attr(&path)?;
+        let mut attr = self.build_attr(&path).await?;
         // The caller addresses this inode by its *overlay* number; never echo
         // the backing inode (hard-link aliases differ per path, not per inode).
         attr.ino = ino;
         Ok(attr)
     }
 
-    /// Convert a nix errno into an `io::Error` for reply propagation.
-    fn errno(e: nix::errno::Errno) -> io::Error {
-        io::Error::from_raw_os_error(e as i32)
-    }
-
     /// Apply `atime`/`mtime` to the backing file behind `path`.
     ///
     /// `TimeOrNow::Now` is expressed as `UTIME_NOW` so the kernel can stamp the
     /// current time itself.
-    fn set_times(&self, path: &Path, atime: TimeOrNow, mtime: TimeOrNow) -> io::Result<()> {
+    async fn set_times(&self, path: &Path, atime: TimeOrNow, mtime: TimeOrNow) -> io::Result<()> {
         fn spec(time: TimeOrNow) -> TimeSpec {
             match time {
                 TimeOrNow::SpecificTime(t) => {
@@ -414,14 +423,14 @@ impl MetaFs {
                 TimeOrNow::Now => TimeSpec::UTIME_NOW,
             }
         }
-        utimensat(
+        uring::utimensat(
             self.dir(),
             path,
-            &spec(atime),
-            &spec(mtime),
+            spec(atime),
+            spec(mtime),
             UtimensatFlags::FollowSymlink,
         )
-        .map_err(Into::into)
+        .await
     }
 
     /// Common tail for operations that materialize a new directory entry
@@ -429,13 +438,13 @@ impl MetaFs {
     /// (it is now stale), register the new inode, and return its attributes.
     ///
     /// Callers must ensure the entry already exists on the backing filesystem.
-    fn attr_after_create(
+    async fn attr_after_create(
         &self,
         path: PathBuf,
         parent: INodeNo,
         name: &OsStr,
     ) -> io::Result<FileAttr> {
-        let mut attr = self.build_attr(&path)?;
+        let mut attr = self.build_attr(&path).await?;
         attr.ino = INodeNo(self.ino_for(parent.0, name));
         self.remember(attr.ino, path, parent);
         self.listings.remove(&parent.0);
@@ -450,86 +459,106 @@ impl MetaFs {
     /// any non-root creator such as the Nix build users creating store paths.
     ///
     /// `lchown` is used so that a symlink itself (not its target) is affected.
-    fn chown_to_request(&self, req: &Request, path: &Path) -> io::Result<()> {
-        nix::unistd::fchownat(
+    async fn chown_to_request(&self, context: RequestContext, path: &Path) -> io::Result<()> {
+        uring::fchownat(
             self.dir(),
             path,
-            Some(Uid::from_raw(req.uid())),
-            Some(Gid::from_raw(req.gid())),
+            Some(Uid::from_raw(context.user_id())),
+            Some(Gid::from_raw(context.group_id())),
             AtFlags::AT_SYMLINK_NOFOLLOW,
         )
-        .map_err(Into::into)
+        .await
     }
 
     /// Return the cached, name-sorted listing for a directory inode, building
     /// and caching it on first use.
-    fn dir_listing(&self, ino: INodeNo) -> io::Result<Arc<Vec<ListingEntry>>> {
+    const fn file_type(kind: Type) -> FileType {
+        match kind {
+            Type::Fifo => FileType::NamedPipe,
+            Type::CharacterDevice => FileType::CharDevice,
+            Type::Directory => FileType::Directory,
+            Type::BlockDevice => FileType::BlockDevice,
+            Type::File => FileType::RegularFile,
+            Type::Symlink => FileType::Symlink,
+            Type::Socket => FileType::Socket,
+        }
+    }
+
+    /// Backing path of a directory and of its parent, for listing entries.
+    fn listing_paths(&self, ino: INodeNo) -> Option<(PathBuf, PathBuf, u64)> {
+        let dir_path = self.underlying_path(ino)?;
+        let parent_ino = self.inodes.get(&ino.0).map_or(ino.0, |node| node.parent);
+        let parent_path = if parent_ino == ino.0 {
+            dir_path.clone()
+        } else {
+            self.underlying_path(INodeNo(parent_ino))
+                .unwrap_or_else(|| dir_path.clone())
+        };
+        Some((dir_path, parent_path, parent_ino))
+    }
+
+    async fn dir_listing(&self, ino: INodeNo) -> io::Result<Arc<Vec<ListingEntry>>> {
         if let Some(listing) = self.listings.get(&ino.0) {
             return Ok(Arc::clone(&listing));
         }
 
-        let dir_path = self.underlying_path(ino).ok_or_else(|| {
-            io::Error::new(ErrorKind::NotFound, format!("no path for inode {ino}"))
-        })?;
-        let dir_attr = self.build_attr_for(ino)?;
-        // The ".." entry should reference the parent directory. The root's
-        // parent is itself (the mount boundary).
-        let parent_ino = self.inodes.get(&ino.0).map_or(ino.0, |node| node.parent);
+        let Some((dir_path, _parent_path, parent_ino)) = self.listing_paths(ino) else {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("no path for inode {ino}"),
+            ));
+        };
 
         let mut entries = vec![
             ListingEntry {
                 name: ".".into(),
                 ino: ino.0,
-                kind: FileType::Directory,
-                attr: dir_attr,
+                kind: OnceLock::from(FileType::Directory),
+                attr: OnceLock::new(),
             },
             ListingEntry {
                 name: "..".into(),
                 ino: parent_ino,
-                kind: FileType::Directory,
-                attr: {
-                    let mut attr = dir_attr;
-                    attr.ino = INodeNo(parent_ino);
-                    attr
-                },
+                kind: OnceLock::from(FileType::Directory),
+                attr: OnceLock::new(),
             },
         ];
 
-        let mut reader = match Dir::openat(
+        let file = match uring::openat(
             self.dir(),
             &dir_path,
             OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC,
             Mode::empty(),
-        ) {
-            Ok(reader) => reader,
+        )
+        .await
+        {
+            Ok(file) => file,
             Err(e) => {
                 error!(
                     "metafs: read_dir {} for ino {ino} failed: {e}",
                     dir_path.display()
                 );
-                return Err(e.into());
+                return Err(e);
             }
         };
 
+        // `getdents` has no io_uring opcode. It runs inline (it is fast, and the
+        // per-entry attribute cost is what gets batched below); keeping it off
+        // the blocking pool avoids hundreds of blocking threads.
+        let mut reader = Dir::from_fd(file.into()).map_err(io::Error::from)?;
         for child in reader.iter() {
-            let child = match child {
-                Ok(child) => child,
-                Err(e) => {
-                    error!("metafs: read_dir {} entry failed: {e}", dir_path.display());
-                    return Err(e.into());
-                }
-            };
+            let child = child.map_err(io::Error::from)?;
             let name = OsStr::from_bytes(child.file_name().to_bytes()).to_os_string();
+            let kind = child.file_type().map(Self::file_type);
             let child_path = Self::join(&dir_path, &name);
-            let mut attr = self.build_attr(&child_path)?;
             // Per-path overlay inode, consistent with `lookup`.
-            attr.ino = INodeNo(self.ino_for(ino.0, &name));
-            self.remember(attr.ino, child_path, ino);
+            let child_ino = self.ino_for(ino.0, &name);
+            self.remember(INodeNo(child_ino), child_path, ino);
             entries.push(ListingEntry {
                 name,
-                ino: attr.ino.0,
-                kind: attr.kind,
-                attr,
+                ino: child_ino,
+                kind: kind.map_or_else(OnceLock::new, OnceLock::from),
+                attr: OnceLock::new(),
             });
         }
 
@@ -540,57 +569,140 @@ impl MetaFs {
         );
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let listing = Arc::new(entries);
-        self.listings.insert(ino.0, Arc::clone(&listing));
+        if listing.len() > LISTING_BATCH {
+            // Small directories are rebuilt on the rare revisit; only listings
+            // spanning several replies are worth retaining.
+            self.listings.insert(ino.0, Arc::clone(&listing));
+        }
         Ok(listing)
+    }
+
+    /// Resolve unknown entry kinds in one batch of statx submissions.
+    async fn resolve_kinds(&self, ino: INodeNo, entries: &[&ListingEntry]) -> io::Result<()> {
+        let Some((dir_path, parent_path, _)) = self.listing_paths(ino) else {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("no path for inode {ino}"),
+            ));
+        };
+        let futures = entries
+            .iter()
+            .filter(|entry| entry.kind.get().is_none())
+            .map(|entry| {
+                let path = if entry.name.as_os_str() == OsStr::new(".") {
+                    dir_path.clone()
+                } else if entry.name.as_os_str() == OsStr::new("..") {
+                    parent_path.clone()
+                } else {
+                    Self::join(&dir_path, &entry.name)
+                };
+                async move {
+                    let st =
+                        uring::fstatat(self.dir(), &path, AtFlags::AT_SYMLINK_NOFOLLOW).await?;
+                    let attr = FileAttr::from_stat(&st)?;
+                    let _ = entry.kind.set(attr.kind);
+                    Ok::<(), io::Error>(())
+                }
+            });
+        for result in join_all(futures).await {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Resolve missing attributes for a reply window in one statx batch.
+    async fn resolve_attrs(&self, ino: INodeNo, entries: &[&ListingEntry]) -> io::Result<()> {
+        let Some((dir_path, parent_path, _)) = self.listing_paths(ino) else {
+            return Err(io::Error::new(
+                ErrorKind::NotFound,
+                format!("no path for inode {ino}"),
+            ));
+        };
+        let futures = entries
+            .iter()
+            .filter(|entry| entry.attr.get().is_none())
+            .map(|entry| {
+                let path = if entry.name.as_os_str() == OsStr::new(".") {
+                    dir_path.clone()
+                } else if entry.name.as_os_str() == OsStr::new("..") {
+                    parent_path.clone()
+                } else {
+                    Self::join(&dir_path, &entry.name)
+                };
+                async move {
+                    let st =
+                        uring::fstatat(self.dir(), &path, AtFlags::AT_SYMLINK_NOFOLLOW).await?;
+                    let mut attr = FileAttr::from_stat(&st)?;
+                    attr.ino = INodeNo(entry.ino);
+                    let _ = entry.kind.set(attr.kind);
+                    let _ = entry.attr.set(attr);
+                    Ok::<(), io::Error>(())
+                }
+            });
+        for result in join_all(futures).await {
+            result?;
+        }
+        Ok(())
     }
 }
 
-impl Filesystem for MetaFs {
-    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::unused_async)]
+impl AsyncFs for MetaFs {
+    fn init(&self, _context: RequestContext) -> impl Future<Output = Result<ResponseInit>> {
         // Ask the kernel to use READDIRPLUS / directory caching and, most
         // importantly, FUSE passthrough (assumed available). Passthrough does
         // not become active until the connection's `max_stack_depth` is > 0
         // (the kernel refuses the backing-open ioctl with EPERM otherwise);
         // 2 also permits backing files on a stacked filesystem (e.g. the
         // NixOS store overlay). No userspace read proxy is involved.
-        let _ = config.add_capabilities(InitFlags::FUSE_DO_READDIRPLUS);
-        let _ = config.add_capabilities(InitFlags::FUSE_PASSTHROUGH);
-        let _ = config.set_max_stack_depth(2);
-        Ok(())
+        std::future::ready(Ok(ResponseInit::new(
+            InitFlags::FUSE_DO_READDIRPLUS | InitFlags::FUSE_PASSTHROUGH,
+            2,
+        )))
     }
 
-    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+    async fn lookup(
+        &self,
+        _context: RequestContext,
+        parent: INodeNo,
+        name: OsString,
+    ) -> Result<ResponseEntry> {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let Some(parent_path) = self.underlying_path(parent) else {
             error!(
-                "metafs: lookup {:?}: no path for parent inode {}",
-                name, parent
+                "metafs: lookup {}: no path for parent inode {parent}",
+                name.display()
             );
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let path = Self::join(&parent_path, name);
-        match self.build_attr(&path) {
+        let path = Self::join(&parent_path, &name);
+        match self.build_attr(&path).await {
             Ok(mut attr) => {
                 // Assign the per-path overlay inode, never the backing ino.
-                attr.ino = INodeNo(self.ino_for(parent.0, name));
+                attr.ino = INodeNo(self.ino_for(parent.0, &name));
                 self.remember(attr.ino, path, parent);
-                reply.entry(&TTL, &attr, Generation(0));
+                Ok(ResponseEntry::new(TTL, attr, Generation(0)))
             }
-            Err(e) => reply.error(e.into()),
+            Err(e) => Err(e.into()),
         }
     }
 
-    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        match self.build_attr_for(ino) {
-            Ok(attr) => reply.attr(&TTL, &attr),
-            Err(e) => reply.error(e.into()),
-        }
-    }
-
-    fn setattr(
+    async fn getattr(
         &self,
-        _req: &Request,
+        _context: RequestContext,
+        ino: INodeNo,
+        _fh: Option<FileHandle>,
+    ) -> Result<ResponseAttr> {
+        self.build_attr_for(ino)
+            .await
+            .map(|attr| ResponseAttr::new(TTL, attr))
+            .map_err(Into::into)
+    }
+
+    async fn setattr(
+        &self,
+        _context: RequestContext,
         ino: INodeNo,
         mode: Option<u32>,
         uid: Option<u32>,
@@ -604,117 +716,116 @@ impl Filesystem for MetaFs {
         _chgtime: Option<std::time::SystemTime>,
         _bkuptime: Option<std::time::SystemTime>,
         _flags: Option<BsdFileFlags>,
-        reply: ReplyAttr,
-    ) {
+    ) -> Result<ResponseAttr> {
         let Some(path) = self.underlying_path(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
         // Apply attribute changes to the backing file; this is a genuine
         // read-write pass-through.
-        if let Some(mode) = mode {
-            if let Err(e) = fchmodat(
+        if let Some(mode) = mode
+            && let Err(e) = uring::fchmodat(
                 self.dir(),
                 &path,
                 Mode::from_bits_truncate(mode & 0o7777),
                 FchmodatFlags::FollowSymlink,
-            ) {
-                error!("metafs: chmod {} failed: {e}", path.display());
-                reply.error(Self::errno(e).into());
-                return;
-            }
+            )
+            .await
+        {
+            error!("metafs: chmod {} failed: {e}", path.display());
+            return Err(e.into());
         }
         if uid.is_some() || gid.is_some() {
             let owner = uid.map(Uid::from_raw);
             let group = gid.map(Gid::from_raw);
-            if let Err(e) = nix::unistd::fchownat(
+            if let Err(e) = uring::fchownat(
                 self.dir(),
                 &path,
                 owner,
                 group,
                 AtFlags::AT_SYMLINK_NOFOLLOW,
-            ) {
+            )
+            .await
+            {
                 error!("metafs: chown {} failed: {e}", path.display());
-                reply.error(Self::errno(e).into());
-                return;
+                return Err(e.into());
             }
         }
         if let Some(size) = size {
-            match openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).map(File::from) {
-                Ok(f) => {
-                    if let Err(e) = f.set_len(size) {
-                        error!("metafs: truncate {} failed: {e}", path.display());
-                        reply.error(e.into());
-                        return;
-                    }
-                }
+            let file = match uring::openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).await
+            {
+                Ok(file) => file,
                 Err(e) => {
                     error!("metafs: truncate open {} failed: {e}", path.display());
-                    reply.error(Self::errno(e).into());
-                    return;
+                    return Err(e.into());
                 }
+            };
+            if let Err(e) = uring::ftruncate(&file, size).await {
+                error!("metafs: truncate {} failed: {e}", path.display());
+                return Err(e.into());
             }
         }
         if (atime.is_some() || mtime.is_some())
-            && let Err(e) = self.set_times(
-                &path,
-                atime.unwrap_or(TimeOrNow::Now),
-                mtime.unwrap_or(TimeOrNow::Now),
-            )
+            && let Err(e) = self
+                .set_times(
+                    &path,
+                    atime.unwrap_or(TimeOrNow::Now),
+                    mtime.unwrap_or(TimeOrNow::Now),
+                )
+                .await
         {
             error!("metafs: utimens {} failed: {e}", path.display());
-            reply.error(e.into());
-            return;
+            return Err(e.into());
         }
-        match self.build_attr(&path) {
-            Ok(attr) => reply.attr(&TTL, &attr),
-            Err(e) => reply.error(e.into()),
+        match self.build_attr(&path).await {
+            Ok(attr) => Ok(ResponseAttr::new(TTL, attr)),
+            Err(e) => Err(e.into()),
         }
     }
 
-    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+    async fn readlink(&self, _context: RequestContext, ino: INodeNo) -> Result<ResponseData> {
         let Some(path) = self.underlying_path(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        match readlinkat(self.dir(), &path) {
-            Ok(target) => reply.data(target.as_os_str().as_encoded_bytes()),
-            Err(e) => reply.error(Self::errno(e).into()),
+        match uring::readlinkat(self.dir(), &path).await {
+            Ok(target) => Ok(ResponseData::new(
+                target.as_os_str().as_encoded_bytes().to_vec(),
+            )),
+            Err(e) => Err(e.into()),
         }
     }
 
-    fn mknod(
+    async fn mknod(
         &self,
-        req: &Request,
+        context: RequestContext,
         parent: INodeNo,
-        name: &OsStr,
+        name: OsString,
         mode: u32,
         umask: u32,
         rdev: u32,
-        reply: ReplyEntry,
-    ) {
+    ) -> Result<ResponseEntry> {
         let Some(parent_path) = self.underlying_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let path = Self::join(&parent_path, name);
+        let path = Self::join(&parent_path, &name);
         let mode = mode & 0o7777 & !umask;
         let kind = mode & libc::S_IFMT;
         let result: io::Result<()> = match kind {
-            libc::S_IFREG => openat(
+            libc::S_IFREG => uring::openat(
                 self.dir(),
                 &path,
                 OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_WRONLY,
                 Mode::from_bits_truncate(mode),
             )
-            .map(drop)
-            .map_err(Into::into),
-            libc::S_IFIFO => mkfifoat(
-                self.dir(),
-                &path,
-                Mode::from_bits_truncate(mode | libc::S_IFIFO),
-            )
-            .map_err(Into::into),
+            .await
+            .map(drop),
+            libc::S_IFIFO => {
+                uring::mkfifoat(
+                    self.dir(),
+                    &path,
+                    Mode::from_bits_truncate(mode | libc::S_IFIFO),
+                )
+                .await
+            }
             libc::S_IFCHR | libc::S_IFBLK | libc::S_IFSOCK => {
                 let flag = match kind {
                     libc::S_IFCHR => nix::sys::stat::SFlag::S_IFCHR,
@@ -725,74 +836,77 @@ impl Filesystem for MetaFs {
                 // before handing them to mknod.
                 let major = ((rdev >> 8) & 0xfff) as libc::c_uint;
                 let minor = ((rdev & 0xff) | ((rdev >> 12) & 0xfff00)) as libc::c_uint;
-                mknodat(
+                uring::mknodat(
                     self.dir(),
                     &path,
                     flag,
                     Mode::from_bits_truncate(mode),
                     libc::makedev(major, minor),
                 )
-                .map_err(Into::into)
+                .await
             }
             _ => Err(ErrorKind::Unsupported.into()),
         };
-        match result.and_then(|()| {
-            self.chown_to_request(req, &path)?;
-            self.attr_after_create(path, parent, name)
-        }) {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
-            Err(e) => {
-                if kind == libc::S_IFREG {
-                    log::debug!(
-                        "metafs: mknod {}: {e}",
-                        Self::join(&parent_path, name).display()
-                    );
-                }
-                reply.error(e.into());
+        if let Err(e) = result {
+            if kind == libc::S_IFREG {
+                log::debug!(
+                    "metafs: mknod {}: {e}",
+                    Self::join(&parent_path, &name).display()
+                );
             }
+            return Err(e.into());
+        }
+        self.chown_to_request(context, &path).await?;
+        match self.attr_after_create(path, parent, &name).await {
+            Ok(attr) => Ok(ResponseEntry::new(TTL, attr, Generation(0))),
+            Err(e) => Err(e.into()),
         }
     }
 
-    fn mkdir(
+    async fn mkdir(
         &self,
-        req: &Request,
+        context: RequestContext,
         parent: INodeNo,
-        name: &OsStr,
+        name: OsString,
         mode: u32,
         umask: u32,
-        reply: ReplyEntry,
-    ) {
+    ) -> Result<ResponseEntry> {
         let Some(parent_path) = self.underlying_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let path = Self::join(&parent_path, name);
-        let result = mkdirat(self.dir(), &path, Mode::from_bits_truncate(mode & !umask))
-            .map_err(io::Error::from)
-            .and_then(|()| {
-                self.chown_to_request(req, &path)?;
-                self.attr_after_create(path, parent, name)
-            });
-        match result {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
-            Err(e) => reply.error(e.into()),
+        let path = Self::join(&parent_path, &name);
+        if let Err(e) =
+            uring::mkdirat(self.dir(), &path, Mode::from_bits_truncate(mode & !umask)).await
+        {
+            return Err(e.into());
+        }
+        self.chown_to_request(context, &path).await?;
+        match self.attr_after_create(path, parent, &name).await {
+            Ok(attr) => Ok(ResponseEntry::new(TTL, attr, Generation(0))),
+            Err(e) => Err(e.into()),
         }
     }
 
-    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    async fn unlink(
+        &self,
+        _context: RequestContext,
+        parent: INodeNo,
+        name: OsString,
+    ) -> Result<ResponseEmpty> {
         let Some(parent_path) = self.underlying_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        match unlinkat(
+        match uring::unlinkat(
             self.dir(),
-            &Self::join(&parent_path, name),
+            &Self::join(&parent_path, &name),
             UnlinkatFlags::NoRemoveDir,
-        ) {
+        )
+        .await
+        {
             Ok(()) => {
                 self.listings.remove(&parent.0);
-                self.forget_path(parent, name);
-                reply.ok();
+                self.forget_path(parent, &name);
+                Ok(ResponseEmpty::new())
             }
             Err(e) => {
                 debug!(
@@ -800,25 +914,31 @@ impl Filesystem for MetaFs {
                     parent_path.display(),
                     name.to_string_lossy()
                 );
-                reply.error(Self::errno(e).into());
+                Err(e.into())
             }
         }
     }
 
-    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+    async fn rmdir(
+        &self,
+        _context: RequestContext,
+        parent: INodeNo,
+        name: OsString,
+    ) -> Result<ResponseEmpty> {
         let Some(parent_path) = self.underlying_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        match unlinkat(
+        match uring::unlinkat(
             self.dir(),
-            &Self::join(&parent_path, name),
+            &Self::join(&parent_path, &name),
             UnlinkatFlags::RemoveDir,
-        ) {
+        )
+        .await
+        {
             Ok(()) => {
                 self.listings.remove(&parent.0);
-                self.forget_path(parent, name);
-                reply.ok();
+                self.forget_path(parent, &name);
+                Ok(ResponseEmpty::new())
             }
             Err(e) => {
                 debug!(
@@ -826,73 +946,67 @@ impl Filesystem for MetaFs {
                     parent_path.display(),
                     name.to_string_lossy()
                 );
-                reply.error(Self::errno(e).into());
+                Err(e.into())
             }
         }
     }
 
-    fn symlink(
+    async fn symlink(
         &self,
-        req: &Request,
+        context: RequestContext,
         parent: INodeNo,
-        link_name: &OsStr,
-        target: &Path,
-        reply: ReplyEntry,
-    ) {
+        link_name: OsString,
+        target: PathBuf,
+    ) -> Result<ResponseEntry> {
         let Some(parent_path) = self.underlying_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let path = Self::join(&parent_path, link_name);
-        let result = symlinkat(target, self.dir(), &path)
-            .map_err(io::Error::from)
-            .and_then(|()| {
-                self.chown_to_request(req, &path)?;
-                self.attr_after_create(path, parent, link_name)
-            });
-        match result {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
-            Err(e) => reply.error(e.into()),
+        let path = Self::join(&parent_path, &link_name);
+        if let Err(e) = uring::symlinkat(&target, self.dir(), &path).await {
+            return Err(e.into());
+        }
+        self.chown_to_request(context, &path).await?;
+        match self.attr_after_create(path, parent, &link_name).await {
+            Ok(attr) => Ok(ResponseEntry::new(TTL, attr, Generation(0))),
+            Err(e) => Err(e.into()),
         }
     }
 
-    fn rename(
+    async fn rename(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         parent: INodeNo,
-        name: &OsStr,
+        name: OsString,
         newparent: INodeNo,
-        newname: &OsStr,
+        newname: OsString,
         _flags: RenameFlags,
-        reply: ReplyEmpty,
-    ) {
+    ) -> Result<ResponseEmpty> {
         let (Some(parent_path), Some(new_parent_path)) = (
             self.underlying_path(parent),
             self.underlying_path(newparent),
         ) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let from = Self::join(&parent_path, name);
-        let to = Self::join(&new_parent_path, newname);
+        let from = Self::join(&parent_path, &name);
+        let to = Self::join(&new_parent_path, &newname);
         // The moved object keeps its synthetic overlay inode; claim the new
         // name under the *same* inode so its xattrs (and label) move with it.
         let moved_ino = self
             .path_inos
             .get(&parent.0)
-            .and_then(|m| m.get(name).map(|v| *v));
+            .and_then(|m| m.get(&name).map(|v| *v));
         // An entry being replaced by the rename is unlinked; its mapping (and
         // that of its subtree) must not survive.
         let replaced_ino = self
             .path_inos
             .get(&newparent.0)
-            .and_then(|m| m.get(newname).map(|v| *v))
+            .and_then(|m| m.get(&newname).map(|v| *v))
             .filter(|ino| Some(*ino) != moved_ino);
-        match renameat(self.dir(), &from, self.dir(), &to) {
+        match uring::renameat(self.dir(), &from, self.dir(), &to).await {
             Ok(()) => {
                 if let Some(ino) = moved_ino {
                     if let Some(mut node) = self.inodes.get_mut(&ino) {
-                        node.path = to.clone();
+                        to.clone_into(&mut node.path);
                         node.parent = newparent.0;
                     }
                     // The overlay inode is shared with every already-remembered
@@ -906,8 +1020,8 @@ impl Filesystem for MetaFs {
                     // scan for the common case of a file being renamed.
                     if self
                         .build_attr(&to)
-                        .map(|attr| attr.kind == FileType::Directory)
-                        .unwrap_or(false)
+                        .await
+                        .is_ok_and(|attr| attr.kind == FileType::Directory)
                     {
                         for mut entry in self.inodes.iter_mut() {
                             if *entry.key() == ino {
@@ -927,22 +1041,22 @@ impl Filesystem for MetaFs {
                 // The old name is now free; a new entry created there must get a
                 // fresh overlay inode rather than inheriting the moved one.
                 if let Some(map) = self.path_inos.get(&parent.0) {
-                    map.remove(name);
+                    map.remove(&name);
                 }
-                if let Some(ino) = replaced_ino {
-                    if let Some(path) = self.inodes.get(&ino).map(|n| n.path.clone()) {
-                        self.drop_subtree(&path);
-                    }
+                if let Some(ino) = replaced_ino
+                    && let Some(path) = self.inodes.get(&ino).map(|n| n.path.clone())
+                {
+                    self.drop_subtree(&path);
                 }
                 if let Some(ino) = moved_ino {
                     self.path_inos
                         .entry(newparent.0)
                         .or_default()
-                        .insert(newname.to_os_string(), ino);
+                        .insert(newname.clone(), ino);
                 }
                 self.listings.remove(&parent.0);
                 self.listings.remove(&newparent.0);
-                reply.ok();
+                Ok(ResponseEmpty::new())
             }
             Err(e) => {
                 error!(
@@ -950,55 +1064,59 @@ impl Filesystem for MetaFs {
                     from.display(),
                     to.display()
                 );
-                reply.error(Self::errno(e).into());
+                Err(e.into())
             }
         }
     }
 
-    fn link(
+    async fn link(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         ino: INodeNo,
         newparent: INodeNo,
-        newname: &OsStr,
-        reply: ReplyEntry,
-    ) {
+        newname: OsString,
+    ) -> Result<ResponseEntry> {
         let (Some(old_path), Some(new_parent_path)) =
             (self.underlying_path(ino), self.underlying_path(newparent))
         else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let path = Self::join(&new_parent_path, newname);
+        let path = Self::join(&new_parent_path, &newname);
         // A hard link shares *content* with the source object, but gets its
         // own synthetic overlay inode so it can carry an independent label.
-        let result = linkat(self.dir(), &old_path, self.dir(), &path, AtFlags::empty())
-            .map_err(io::Error::from)
-            .and_then(|()| self.attr_after_create(path, newparent, newname));
-        match result {
-            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
-            Err(e) => reply.error(e.into()),
+        if let Err(e) =
+            uring::linkat(self.dir(), &old_path, self.dir(), &path, AtFlags::empty()).await
+        {
+            return Err(e.into());
+        }
+        match self.attr_after_create(path, newparent, &newname).await {
+            Ok(attr) => Ok(ResponseEntry::new(TTL, attr, Generation(0))),
+            Err(e) => Err(e.into()),
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn exchange(
+    async fn exchange(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         _parent: INodeNo,
-        _name: &OsStr,
+        _name: OsString,
         _newparent: INodeNo,
-        _newname: &OsStr,
+        _newname: OsString,
         _options: u64,
-        reply: ReplyEmpty,
-    ) {
-        reply.error(Errno::EROFS);
+    ) -> Result<ResponseEmpty> {
+        Err(Errno::EROFS)
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    async fn open(
+        &self,
+        _context: RequestContext,
+        ino: INodeNo,
+        flags: OpenFlags,
+        reply: &fuser::ReplyOpen,
+    ) -> Result<ResponseOpen> {
         let Some(path) = self.underlying_path(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
         // Open the backing with the requested access mode so the kernel can
         // forward both reads and writes straight through: passthrough I/O uses
@@ -1010,12 +1128,11 @@ impl Filesystem for MetaFs {
         } else {
             OFlag::O_RDONLY
         };
-        let file = match openat(self.dir(), &path, oflag, Mode::empty()).map(File::from) {
+        let file = match uring::openat(self.dir(), &path, oflag, Mode::empty()).await {
             Ok(file) => file,
             Err(e) => {
                 error!("metafs: open {} failed: {e}", path.display());
-                reply.error(Self::errno(e).into());
-                return;
+                return Err(e.into());
             }
         };
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
@@ -1024,250 +1141,272 @@ impl Filesystem for MetaFs {
         // reads are served straight from this fd. The kernel refuses a
         // different backing ID for an inode that already has one, so reuse a
         // single BackingId per inode (kept alive for the process lifetime).
+        if let Some(existing) = self.backings.get(&ino.0) {
+            let existing = existing.clone();
+            return Ok(
+                ResponseOpen::new(FileHandle(fh), FopenFlags::empty()).with_backing(existing)
+            );
+        }
         match reply.open_backing(&file) {
             Ok(backing) => {
-                let entry = self
-                    .backings
+                let backing = Arc::new(backing);
+                self.backings
                     .entry(ino.0)
-                    .or_insert_with(|| Arc::new(backing));
-                reply.opened_passthrough(FileHandle(fh), FopenFlags::empty(), &entry);
+                    .or_insert_with(|| Arc::clone(&backing));
+                Ok(ResponseOpen::new(FileHandle(fh), FopenFlags::empty()).with_backing(backing))
             }
             Err(e) => {
                 log::warn!(
                     "metafs: passthrough unavailable for {}: {e}",
                     path.display()
                 );
-                reply.opened(FileHandle(fh), FopenFlags::empty());
+                Ok(ResponseOpen::new(FileHandle(fh), FopenFlags::empty()))
             }
         }
     }
 
-    fn write(
+    async fn read(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
-        data: &[u8],
+        size: u32,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
+    ) -> Result<ResponseData> {
+        let Some(path) = self.underlying_path(ino) else {
+            return Err(Errno::ENOENT);
+        };
+        let file = match uring::openat(self.dir(), &path, OFlag::O_RDONLY, Mode::empty()).await {
+            Ok(file) => file,
+            Err(e) => {
+                error!("metafs: read open {} failed: {e}", path.display());
+                return Err(e.into());
+            }
+        };
+        let mut buf = vec![0u8; size as usize];
+        match uring::read(&file, &mut buf, offset).await {
+            Ok(n) => {
+                buf.truncate(n);
+                Ok(ResponseData::new(buf))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn write(
+        &self,
+        _context: RequestContext,
+        ino: INodeNo,
+        _fh: FileHandle,
+        offset: u64,
+        data: Vec<u8>,
         _write_flags: WriteFlags,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
-        reply: ReplyWrite,
-    ) {
+    ) -> Result<ResponseWrite> {
         // Normally the kernel forwards writes straight to the passthrough
         // backing fd and this handler is never entered. If one does arrive
         // (e.g. an open whose passthrough registration failed), write through
         // to the backing filesystem exactly as the kernel would.
         let Some(path) = self.underlying_path(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let file = match openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).map(File::from) {
+        let file = match uring::openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).await {
             Ok(file) => file,
             Err(e) => {
                 error!("metafs: write open {} failed: {e}", path.display());
-                reply.error(Self::errno(e).into());
-                return;
+                return Err(e.into());
             }
         };
-        match file.write_all_at(data, offset) {
+        match uring::write_all_at(&file, &data, offset).await {
             Ok(()) => {
                 let written = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                reply.written(written);
+                Ok(ResponseWrite::new(written))
             }
-            Err(e) => reply.error(e.into()),
+            Err(e) => Err(e.into()),
         }
     }
 
     fn flush(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         _ino: INodeNo,
         _fh: FileHandle,
         _lock_owner: LockOwner,
-        reply: ReplyEmpty,
-    ) {
+    ) -> impl Future<Output = Result<ResponseEmpty>> {
         // Nothing is buffered in userspace; the source is authoritative.
-        reply.ok();
+        std::future::ready(Ok(ResponseEmpty::new()))
     }
 
     fn release(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         _ino: INodeNo,
         _fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
-        reply: ReplyEmpty,
-    ) {
+    ) -> impl Future<Output = Result<ResponseEmpty>> {
         // The backing BackingId is intentionally kept alive for the process
         // lifetime; nothing to release in userspace.
-        reply.ok();
+        std::future::ready(Ok(ResponseEmpty::new()))
     }
 
-    fn opendir(&self, _req: &Request, _ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn opendir(
+        &self,
+        _context: RequestContext,
+        _ino: INodeNo,
+        _flags: OpenFlags,
+    ) -> impl Future<Output = Result<ResponseOpen>> {
         // Keep the page-cache flag for file content but not the directory-
         // entry cache: this filesystem is mutable, and `self.listings` (which
         // we invalidate on every structural change) is the only authoritative
         // readdir source.
-        reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE);
+        std::future::ready(Ok(ResponseOpen::new(
+            FileHandle(0),
+            FopenFlags::FOPEN_KEEP_CACHE,
+        )))
     }
 
-    fn readdir(
+    async fn readdir(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectory,
-    ) {
-        let listing = match self.dir_listing(ino) {
-            Ok(listing) => listing,
-            Err(e) => {
-                reply.error(e.into());
-                return;
-            }
-        };
-        for (i, entry) in listing
-            .iter()
-            .enumerate()
-            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-        {
-            if reply.add(INodeNo(entry.ino), (i + 1) as u64, entry.kind, &entry.name) {
+        mut builder: DirEntListBuilder<'_>,
+    ) -> Result<()> {
+        let listing = self.dir_listing(ino).await?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let window: Vec<&ListingEntry> = listing.iter().skip(start).take(LISTING_BATCH).collect();
+        self.resolve_kinds(ino, &window).await?;
+        for (i, entry) in listing.iter().enumerate().skip(start).take(LISTING_BATCH) {
+            let kind = entry.kind.get().copied().expect("kind resolved for reply");
+            if builder.add(INodeNo(entry.ino), (i + 1) as u64, kind, &entry.name) {
                 break;
             }
         }
-        reply.ok();
+        Ok(())
     }
 
-    fn readdirplus(
+    async fn readdirplus(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
-        mut reply: ReplyDirectoryPlus,
-    ) {
-        let listing = match self.dir_listing(ino) {
-            Ok(listing) => listing,
-            Err(e) => {
-                reply.error(e.into());
-                return;
-            }
-        };
-        for (i, entry) in listing
-            .iter()
-            .enumerate()
-            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-        {
-            if reply.add(
+        mut builder: DirEntPlusListBuilder<'_>,
+    ) -> Result<()> {
+        let listing = self.dir_listing(ino).await?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let window: Vec<&ListingEntry> = listing.iter().skip(start).take(LISTING_BATCH).collect();
+        self.resolve_attrs(ino, &window).await?;
+        for (i, entry) in listing.iter().enumerate().skip(start).take(LISTING_BATCH) {
+            let attr = entry.attr.get().expect("attribute resolved for reply");
+            if builder.add(
                 INodeNo(entry.ino),
                 (i + 1) as u64,
                 &entry.name,
                 &TTL,
-                &entry.attr,
+                attr,
                 Generation(0),
             ) {
                 break;
             }
         }
-        reply.ok();
+        Ok(())
     }
 
     fn releasedir(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         _ino: INodeNo,
         _fh: FileHandle,
         _flags: OpenFlags,
-        reply: ReplyEmpty,
-    ) {
-        reply.ok();
+    ) -> impl Future<Output = Result<ResponseEmpty>> {
+        std::future::ready(Ok(ResponseEmpty::new()))
     }
 
     fn fsync(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         _ino: INodeNo,
         _fh: FileHandle,
         _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
-        reply.ok();
+    ) -> impl Future<Output = Result<ResponseEmpty>> {
+        std::future::ready(Ok(ResponseEmpty::new()))
     }
 
     fn fsyncdir(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         _ino: INodeNo,
         _fh: FileHandle,
         _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
-        reply.ok();
+    ) -> impl Future<Output = Result<ResponseEmpty>> {
+        std::future::ready(Ok(ResponseEmpty::new()))
     }
 
-    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+    async fn statfs(&self, _context: RequestContext, _ino: INodeNo) -> Result<ResponseStatfs> {
         #[allow(clippy::cast_possible_truncation)]
-        match nix::sys::statvfs::fstatvfs(&self.source_fd) {
-            Ok(st) => reply.statfs(
-                st.blocks(),
-                st.blocks_free(),
-                st.blocks_available(),
-                st.files(),
-                st.files_free(),
-                st.fragment_size() as u32,
-                st.name_max() as u32,
-                st.fragment_size() as u32,
-            ),
-            Err(_) => reply.error(Errno::EIO),
-        }
+        uring::fstatvfs(self.dir())
+            .await
+            .map_or(Err(Errno::EIO), |st| {
+                Ok(ResponseStatfs::new(
+                    st.blocks(),
+                    st.blocks_free(),
+                    st.blocks_available(),
+                    st.files(),
+                    st.files_free(),
+                    st.fragment_size() as u32,
+                    st.name_max() as u32,
+                    st.fragment_size() as u32,
+                ))
+            })
     }
 
     fn setxattr(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         ino: INodeNo,
-        name: &OsStr,
-        value: &[u8],
+        name: OsString,
+        value: Vec<u8>,
         flags: i32,
         _position: u32,
-        reply: ReplyEmpty,
-    ) {
-        let path = self
-            .underlying_path(ino)
-            .map_or_else(|| "?".into(), |p| p.display().to_string());
+    ) -> impl Future<Output = Result<ResponseEmpty>> {
         let value_dbg = if name == OsStr::new("security.selinux") {
             format!("{value:?}")
         } else {
             format!("<{} bytes>", value.len())
         };
         log::debug!(
-            "metafs: SETXATTR ino={} {} flags={flags} path={} value={value_dbg}",
+            "metafs: SETXATTR ino={} {} flags={flags} value={value_dbg}",
             ino.0,
             name.to_string_lossy(),
-            path
         );
-        match self
-            .xattrs
-            .set(ino.0, name.to_os_string(), value.to_vec(), flags)
-        {
-            Ok(()) => reply.ok(),
-            Err(SetError::Exists) => reply.error(Errno::EEXIST),
-            Err(SetError::NoAttribute) => reply.error(Errno::NO_XATTR),
-        }
+        std::future::ready(match self.xattrs.set(ino.0, name, value, flags) {
+            Ok(()) => Ok(ResponseEmpty::new()),
+            Err(SetError::Exists) => Err(Errno::EEXIST),
+            Err(SetError::NoAttribute) => Err(Errno::NO_XATTR),
+        })
     }
 
-    fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let Some(value) = self.xattrs.get(ino.0, name) else {
+    fn getxattr(
+        &self,
+        _context: RequestContext,
+        ino: INodeNo,
+        name: OsString,
+        size: u32,
+    ) -> impl Future<Output = Result<ResponseXattr>> {
+        let Some(value) = self.xattrs.get(ino.0, &name) else {
             log::debug!(
                 "metafs: GETXATTR ino={} {} size={size} -> ENODATA",
                 ino.0,
                 name.to_string_lossy()
             );
-            reply.error(Errno::NO_XATTR);
-            return;
+            return std::future::ready(Err(Errno::NO_XATTR));
         };
         let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
         log::debug!(
@@ -1275,50 +1414,68 @@ impl Filesystem for MetaFs {
             ino.0,
             name.to_string_lossy()
         );
-        if size == 0 {
-            reply.size(len);
+        std::future::ready(if size == 0 {
+            Ok(ResponseXattr::size(len))
         } else if len > size {
-            reply.error(Errno::ERANGE);
+            Err(Errno::ERANGE)
         } else {
-            reply.data(&value);
-        }
+            Ok(ResponseXattr::data(value))
+        })
     }
 
-    fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let names = self.xattrs.list(ino.0);
+    fn listxattr(
+        &self,
+        _context: RequestContext,
+        ino: INodeNo,
+        size: u32,
+    ) -> impl Future<Output = Result<ResponseXattr>> {
         // Each name is NUL-terminated in the wire format.
-        let total = u32::try_from(names.iter().map(|n| n.len()).sum::<usize>() + names.len())
-            .unwrap_or(u32::MAX);
-        if size == 0 {
-            reply.size(total);
+        let (count, bytes) = self
+            .xattrs
+            .list(ino.0)
+            .fold((0usize, 0usize), |(count, bytes), name| {
+                (count + 1, bytes + name.len())
+            });
+        let total = u32::try_from(bytes + count).unwrap_or(u32::MAX);
+        std::future::ready(if size == 0 {
+            Ok(ResponseXattr::size(total))
         } else if total > size {
-            reply.error(Errno::ERANGE);
+            Err(Errno::ERANGE)
         } else {
             let mut buf = Vec::with_capacity(total as usize);
-            for name in &names {
+            for name in self.xattrs.list(ino.0) {
                 buf.extend_from_slice(name.as_encoded_bytes());
                 buf.push(0);
             }
-            reply.data(&buf);
-        }
+            Ok(ResponseXattr::data(buf))
+        })
     }
 
-    fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        if self.xattrs.remove(ino.0, name) {
-            reply.ok();
+    fn removexattr(
+        &self,
+        _context: RequestContext,
+        ino: INodeNo,
+        name: OsString,
+    ) -> impl Future<Output = Result<ResponseEmpty>> {
+        std::future::ready(if self.xattrs.remove(ino.0, &name) {
+            Ok(ResponseEmpty::new())
         } else {
-            reply.error(Errno::NO_XATTR);
-        }
+            Err(Errno::NO_XATTR)
+        })
     }
 
-    fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+    async fn access(
+        &self,
+        _context: RequestContext,
+        ino: INodeNo,
+        mask: AccessFlags,
+    ) -> Result<ResponseEmpty> {
         let Some(path) = self.underlying_path(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
         let flags = nix::unistd::AccessFlags::from_bits_truncate(mask.bits());
-        if let Err(e) = faccessat(self.dir(), &path, flags, AtFlags::empty()) {
-            if e == nix::errno::Errno::ENOENT {
+        if let Err(e) = uring::faccessat(self.dir(), &path, flags, AtFlags::empty()).await {
+            if e.raw_os_error() == Some(libc::ENOENT) {
                 debug!("metafs: access {}: {e}", path.display());
             } else {
                 error!(
@@ -1327,167 +1484,154 @@ impl Filesystem for MetaFs {
                     mask
                 );
             }
-            reply.error(Self::errno(e).into());
+            Err(e.into())
         } else {
-            reply.ok();
+            Ok(ResponseEmpty::new())
         }
     }
 
-    fn create(
+    async fn create(
         &self,
-        req: &Request,
+        context: RequestContext,
         parent: INodeNo,
-        name: &OsStr,
+        name: OsString,
         mode: u32,
         umask: u32,
         flags: i32,
-        reply: ReplyCreate,
-    ) {
+        reply: &fuser::ReplyCreate,
+    ) -> Result<ResponseCreate> {
         let Some(parent_path) = self.underlying_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let path = Self::join(&parent_path, name);
+        let path = Self::join(&parent_path, &name);
         let write = (flags & libc::O_ACCMODE) != libc::O_RDONLY;
         let oflag = if write {
             OFlag::O_RDWR
         } else {
             OFlag::O_RDONLY
         };
-        let file = match openat(
+        let file = match uring::openat(
             self.dir(),
             &path,
             oflag | OFlag::O_CREAT,
             Mode::from_bits_truncate(mode & !umask),
         )
-        .map(File::from)
+        .await
         {
             Ok(file) => file,
             Err(e) => {
                 error!("metafs: create {} failed: {e}", path.display());
-                reply.error(Self::errno(e).into());
-                return;
+                return Err(e.into());
             }
         };
         // Honour the requested mode (FUSE passes the caller's umask).
-        if let Err(e) = fchmodat(
+        if let Err(e) = uring::fchmodat(
             self.dir(),
             &path,
             Mode::from_bits_truncate(mode & 0o7777 & !umask),
             FchmodatFlags::FollowSymlink,
-        ) {
+        )
+        .await
+        {
             debug!("metafs: create chmod {}: {e}", path.display());
         }
-        if let Err(e) = self.chown_to_request(req, &path) {
+        if let Err(e) = self.chown_to_request(context, &path).await {
             error!("metafs: create chown {} failed: {e}", path.display());
-            reply.error(e.into());
-            return;
+            return Err(e.into());
         }
-        let st = match fstat(&file) {
+        let st = match uring::fstat(&file).await {
             Ok(st) => st,
             Err(e) => {
                 error!("metafs: create stat {} failed: {e}", path.display());
-                reply.error(Self::errno(e).into());
-                return;
+                return Err(e.into());
             }
         };
         let mut attr = match FileAttr::from_stat(&st) {
             Ok(attr) => attr,
             Err(e) => {
                 error!("metafs: create stat {} failed: {e}", path.display());
-                reply.error(e.into());
-                return;
+                return Err(e.into());
             }
         };
-        attr.ino = INodeNo(self.ino_for(parent.0, name));
+        attr.ino = INodeNo(self.ino_for(parent.0, &name));
         self.remember(attr.ino, path.clone(), parent);
         self.listings.remove(&parent.0);
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         match reply.open_backing(&file) {
             Ok(backing) => {
-                let entry = self
-                    .backings
+                let backing = Arc::new(backing);
+                self.backings
                     .entry(attr.ino.0)
-                    .or_insert_with(|| Arc::new(backing));
-                reply.created_passthrough(
-                    &TTL,
-                    &attr,
+                    .or_insert_with(|| Arc::clone(&backing));
+                Ok(ResponseCreate::new(
+                    TTL,
+                    attr,
                     Generation(0),
                     FileHandle(fh),
                     FopenFlags::empty(),
-                    &entry,
-                );
+                )
+                .with_backing(backing))
             }
             Err(e) => {
                 log::warn!(
                     "metafs: passthrough unavailable for {}: {e}",
                     path.display()
                 );
-                reply.created(
-                    &TTL,
-                    &attr,
+                Ok(ResponseCreate::new(
+                    TTL,
+                    attr,
                     Generation(0),
                     FileHandle(fh),
                     FopenFlags::empty(),
-                );
+                ))
             }
         }
     }
 
-    fn fallocate(
+    async fn fallocate(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         ino: INodeNo,
         _fh: FileHandle,
         offset: u64,
         length: u64,
         mode: i32,
-        reply: ReplyEmpty,
-    ) {
+    ) -> Result<ResponseEmpty> {
         let Some(path) = self.underlying_path(ino) else {
-            reply.error(Errno::ENOENT);
-            return;
+            return Err(Errno::ENOENT);
         };
-        let file = match openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).map(File::from) {
+        let file = match uring::openat(self.dir(), &path, OFlag::O_WRONLY, Mode::empty()).await {
             Ok(file) => file,
             Err(e) => {
                 error!("metafs: fallocate open {} failed: {e}", path.display());
-                reply.error(Self::errno(e).into());
-                return;
+                return Err(e.into());
             }
         };
-        let flags = nix::fcntl::FallocateFlags::from_bits_truncate(mode);
-        match nix::fcntl::fallocate(
-            &file,
-            flags,
-            libc::off_t::try_from(offset).unwrap_or(libc::off_t::MAX),
-            libc::off_t::try_from(length).unwrap_or(libc::off_t::MAX),
-        ) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(Self::errno(e).into()),
+        match uring::fallocate(&file, mode, offset, length).await {
+            Ok(()) => Ok(ResponseEmpty::new()),
+            Err(e) => Err(e.into()),
         }
     }
 
     fn ioctl(
         &self,
-        _req: &Request,
+        _context: RequestContext,
         _ino: INodeNo,
         _fh: FileHandle,
         _flags: IoctlFlags,
         _cmd: u32,
-        in_data: &[u8],
+        in_data: Vec<u8>,
         out_size: u32,
-        reply: ReplyIoctl,
-    ) {
-        if in_data.is_empty() && out_size == 0 {
+    ) -> impl Future<Output = Result<ResponseIoctl>> {
+        std::future::ready(if in_data.is_empty() && out_size == 0 {
             // Nothing to shuttle; ack the probe without attempting to fill
             // caller-provided buffers (fuser would reject those later).
-            reply.ioctl(0, &[]);
+            Ok(ResponseIoctl::new(0, Vec::new()))
         } else {
             // Unsupported ioctls on regular files. Quietly report ENOSYS so
             // callers fall back to generic handling (this also avoids fuser's
             // per-request "not implemented" warning flooding the console).
-            reply.error(Errno::ENOSYS);
-        }
+            Err(Errno::ENOSYS)
+        })
     }
 }

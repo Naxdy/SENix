@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use fuser::{Config, MountOption};
 use metafs::fs::MetaFs;
+use metafs::fs::async_fs::TokioAdapter;
 use tempfile::TempDir;
 
 // EROFS errno value on Linux.
@@ -55,7 +56,7 @@ fn mount(source: &Path, mountpoint: &Path) -> io::Result<fuser::BackgroundSessio
         .mount_options
         .push(MountOption::FSName("metafs-test".to_string()));
     config.n_threads = Some(4);
-    let fs = MetaFs::new(source)?;
+    let fs = TokioAdapter::new(MetaFs::new(source)?)?;
     fuser::spawn_mount(fs, mountpoint, &config)
 }
 
@@ -155,6 +156,28 @@ fn sys_removexattr(path: &Path, name: &str) -> io::Result<()> {
     }
 }
 
+#[test]
+fn concurrent_opens_of_one_inode() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse unavailable");
+        return;
+    }
+
+    let source = setup_source();
+    let mountpoint = TempDir::new().unwrap();
+    let _session = mount(source.path(), mountpoint.path()).unwrap();
+    let path = mountpoint.path().join("hello.txt");
+
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..25 {
+                    assert_eq!(fs::read(&path).unwrap(), b"hello world\n");
+                }
+            });
+        }
+    });
+}
 #[test]
 fn read_operations_pass_through_to_underlying() {
     if !fuse_available() {
@@ -307,7 +330,7 @@ fn xattrs_are_stored_in_memory_and_leave_underlying_untouched() {
     let src_file = source.path().join("hello.txt");
 
     // Nothing pre-existing on either side.
-    assert!(sys_listxattr(&mnt_file).unwrap().is_empty());
+    assert_eq!(sys_listxattr(&mnt_file).unwrap(), Vec::<String>::new());
 
     // set/get round-trip through the mount.
     sys_setxattr(&mnt_file, "user.color", b"red", 0).unwrap();
@@ -319,7 +342,7 @@ fn xattrs_are_stored_in_memory_and_leave_underlying_untouched() {
     );
 
     // The underlying file must not carry the labels.
-    assert!(sys_listxattr(&src_file).unwrap().is_empty());
+    assert_eq!(sys_listxattr(&src_file).unwrap(), Vec::<String>::new());
 
     // XATTR_CREATE on an existing attribute is refused, XATTR_REPLACE on a
     // missing one is refused.
@@ -354,11 +377,10 @@ fn xattrs_are_stored_in_memory_and_leave_underlying_untouched() {
     assert_eq!(sys_getxattr(&mnt_file, "user.color").unwrap(), b"red");
 
     // Syscall-level xattrs never touch the underlying filesystem.
-    assert!(sys_listxattr(&src_file).unwrap().is_empty());
-    assert!(
-        sys_listxattr(&source.path().join("sub/nested.txt"))
-            .unwrap()
-            .is_empty()
+    assert_eq!(sys_listxattr(&src_file).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        sys_listxattr(&source.path().join("sub/nested.txt")).unwrap(),
+        Vec::<String>::new()
     );
 }
 
@@ -402,8 +424,8 @@ fn hardlinked_paths_get_distinct_overlay_inodes_and_labels() {
     assert_eq!(sys_getxattr(&mnt_b, "user.color").unwrap(), b"blue");
 
     // The shared backing inode is never written through the overlay.
-    assert!(sys_listxattr(&a_path).unwrap().is_empty());
-    assert!(sys_listxattr(&b_path).unwrap().is_empty());
+    assert_eq!(sys_listxattr(&a_path).unwrap(), Vec::<String>::new());
+    assert_eq!(sys_listxattr(&b_path).unwrap(), Vec::<String>::new());
 }
 
 #[test]

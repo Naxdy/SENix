@@ -73,6 +73,14 @@ testers.runNixOSTest {
           machine.succeed(f'test -z "$(cat "{mnt}/empty")"')
           machine.succeed(f'ls -a "{mnt}" >/dev/null && df "{mnt}" >/dev/null')
 
+      with subtest("concurrent opens of the same inode"):
+          machine.succeed(
+              f'fails=0; pids=""; '
+              f'for i in $(seq 1 24); do cat "{mnt}/big.bin" > /dev/null & pids="$pids $!"; done; '
+              f'for p in $pids; do wait "$p" || fails=$((fails + 1)); done; '
+              f'test "$fails" = 0'
+          )
+
       with subtest("structural mutations pass through to the underlying filesystem"):
           # Create a file and a directory *through the overlay*; both must exist
           # on the real backing tree and be fully readable there.

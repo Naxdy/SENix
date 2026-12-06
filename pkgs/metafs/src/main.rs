@@ -22,6 +22,7 @@ use clap::Parser;
 use fuser::{Config, MountOption, Session, SessionACL};
 use log::{Metadata, Record, debug};
 use metafs::fs::MetaFs;
+use metafs::fs::async_fs::TokioAdapter;
 use nix::sys::socket::{
     AddressFamily, MsgFlags, SockFlag, SockType, UnixAddr, connect, send, socket as open_socket,
 };
@@ -133,7 +134,8 @@ struct Cli {
     read_write: bool,
 }
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     open_kmsg();
@@ -215,12 +217,9 @@ fn session_config(
     // options can still request `allow_root` explicitly.
     config.acl = SessionACL::All;
 
-    // Handlers whose path crosses a sandbox chroot's store bind block on a
-    // nested request of their own, so the pool has to leave room for nesting
-    // even on a single-CPU machine — `available_parallelism` reports 1 there.
     let threads = std::thread::available_parallelism()
         .map_or(4, std::num::NonZeroUsize::get)
-        .clamp(2, 16);
+        .min(16);
     config.n_threads = Some(threads);
     #[cfg(target_os = "linux")]
     {
@@ -388,7 +387,7 @@ impl StartNamespace {
     /// (`manifest.nix -> /nix/store/…`), so `/nix/store` has to lead to the
     /// backing in here as well, or following them fails with `ENOENT`. Our own
     /// busy mount being a slave keeps the bind local.
-    fn isolate(&self, backing: &Path) -> io::Result<()> {
+    fn isolate(backing: &Path) -> io::Result<()> {
         nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNS).map_err(errno)?;
         nix::mount::mount(
             None::<&str>,
@@ -490,7 +489,7 @@ fn serve_filesystem(
     let (mounted_tx, mounted_rx) = mpsc::channel::<()>();
 
     let handle = std::thread::spawn(move || -> io::Result<()> {
-        if let Err(e) = thread_start.isolate(&target) {
+        if let Err(e) = StartNamespace::isolate(&target) {
             let _ = ready_tx.send(Err(io::Error::new(e.kind(), e.to_string())));
             return Err(e);
         }
@@ -499,14 +498,21 @@ fn serve_filesystem(
             let _ = ready_tx.send(Err(io::Error::new(e.kind(), e.to_string())));
             return Err(e);
         }
+        let fs = match TokioAdapter::new(fs) {
+            Ok(fs) => fs,
+            Err(e) => {
+                let _ = ready_tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+                return Err(e);
+            }
+        };
         let _ = ready_tx.send(Ok(()));
 
         let session = Session::from_fd(fs, fuse.into(), config.acl, config.clone())?;
         // The mount must stay attached until the mount-time probe has been
         // served, so a helper waits for it and then drops this copy: from then
         // on the backing resolution walks the plain filesystem instead of this
-        // daemon's own mount. In the brief window before that the pool's nesting
-        // headroom covers the probe.
+        // daemon's own mount. In the brief window before that, requests the probe
+        // re-enters are answered by the executor while the mount is still up.
         let detacher = {
             let target = target.clone();
             std::thread::spawn(move || {
