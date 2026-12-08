@@ -42,7 +42,19 @@ let
               # last on the kernel command line, so /dev/console is the VGA tty.
               # Also not the journal: journald reading /dev/kmsg can itself be
               # denied under enforcement.
-              ExecStart = "${pkgs.bash}/bin/bash -c 'echo SENIX-SWITCHROOT > /dev/${qemu-common.qemuSerialDevice}'";
+              ExecStart = "${pkgs.bash}/bin/bash -c 'read -r up _ < /proc/uptime; echo \"SENIX-SWITCHROOT $up\" > /dev/${qemu-common.qemuSerialDevice}'";
+            };
+          };
+          # Marks completion of the post-switch work (the store relabel is the
+          # dominant part); used only to report timing.
+          systemd.services.senix-ready-marker = {
+            description = "Print a console marker once boot completed";
+            wantedBy = [ "multi-user.target" ];
+            after = [ "multi-user.target" ];
+            unitConfig.DefaultDependencies = false;
+            serviceConfig = {
+              Type = "oneshot";
+              ExecStart = "${pkgs.bash}/bin/bash -c 'read -r up _ < /proc/uptime; echo \"SENIX-READY $up\" > /dev/${qemu-common.qemuSerialDevice}'";
             };
           };
         }
@@ -103,6 +115,20 @@ testers.runNixOSTest {
       with subtest("the installer boots to multi-user.target"):
           machine.wait_for_unit("multi-user.target", timeout=dt.timedelta(minutes=15))
           machine.succeed("systemctl is-active multi-user.target")
+
+      with subtest("report post-switch boot time"):
+          machine.wait_for_console_text("SENIX-READY", timeout=dt.timedelta(minutes=5))
+          console_log = machine.get_console_log()
+
+          def marker_seconds(marker: str) -> float:
+              for line in console_log.splitlines():
+                  if marker in line:
+                      return float(line.split(marker, 1)[1].split()[0])
+              raise AssertionError(f"no timestamp for {marker}")
+
+          elapsed = marker_seconds("SENIX-READY") - marker_seconds(MARKER)
+          assert elapsed < 90, f"post-switch boot took {elapsed:.1f}s (budget 90s)"
+          print(f"[senix] post-switch boot: {elapsed:.1f}s")
 
       with subtest("SELinux is active over the metafs store"):
           # Both Enforcing and Permissive are valid here: the image ships in

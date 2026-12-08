@@ -18,13 +18,11 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use async_channel::{Receiver, Sender};
-use dashmap::DashMap;
-use fuser::{Errno, RequestId};
+use fuser::Errno;
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::{LocalOptions, LocalRuntime};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
-use tokio::task::AbortHandle;
 
 use crate::fs::async_fs::{AsyncFs, RequestContext, ResponseInit};
 
@@ -33,7 +31,7 @@ use super::driver::{self, Handle};
 pub(crate) type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub(crate) enum Command {
-    Task(RequestId, BoxFuture),
+    Task(BoxFuture),
 }
 
 enum Control {
@@ -42,19 +40,6 @@ enum Control {
         oneshot::Sender<std::result::Result<ResponseInit, Errno>>,
     ),
     Destroy(oneshot::Sender<()>),
-}
-
-/// Removes a request from the in-flight map when its task ends, panic
-/// included.
-struct InFlightGuard {
-    in_flight: Arc<DashMap<RequestId, AbortHandle>>,
-    id: RequestId,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.in_flight.remove(&self.id);
-    }
 }
 
 pub struct Runtime {
@@ -135,7 +120,6 @@ impl RuntimePool {
     /// [`NonZero`] rules out.
     pub fn new<T: AsyncFs + 'static>(inner: &Arc<T>) -> io::Result<Self> {
         let count = thread::available_parallelism().map_or(1usize, NonZero::get);
-        let in_flight: Arc<DashMap<RequestId, AbortHandle>> = Arc::default();
         let (work, work_rx) = async_channel::unbounded();
         let mut workers = Vec::with_capacity(count);
 
@@ -143,18 +127,11 @@ impl RuntimePool {
             let (control, control_rx) = mpsc::unbounded_channel();
             let (ready, ready_rx) = oneshot::channel();
             let thread_inner = Arc::clone(inner);
-            let thread_in_flight = Arc::clone(&in_flight);
             let thread_work = work_rx.clone();
             let thread = thread::Builder::new()
                 .name(format!("metafs-async-{index}"))
                 .spawn(move || {
-                    worker(
-                        control_rx,
-                        thread_work,
-                        thread_inner,
-                        thread_in_flight,
-                        ready,
-                    );
+                    worker(control_rx, thread_work, thread_inner, ready);
                 })?;
             match ready_rx.blocking_recv() {
                 Ok(Ok(())) => {}
@@ -242,7 +219,6 @@ fn worker<T: AsyncFs + 'static>(
     mut control: UnboundedReceiver<Control>,
     work: Receiver<Command>,
     inner: Arc<T>,
-    in_flight: Arc<DashMap<RequestId, AbortHandle>>,
     ready: oneshot::Sender<io::Result<()>>,
 ) {
     let runtime = match Runtime::new() {
@@ -262,9 +238,6 @@ fn worker<T: AsyncFs + 'static>(
                         let _ = reply.send(inner.init(context).await);
                     }
                     Some(Control::Destroy(reply)) => {
-                        for entry in in_flight.iter() {
-                            entry.abort();
-                        }
                         inner.destroy().await;
                         let _ = reply.send(());
                         break;
@@ -272,18 +245,10 @@ fn worker<T: AsyncFs + 'static>(
                     None => break,
                 },
                 message = work.recv() => match message {
-                    Ok(Command::Task(id, future)) => {
-                        let task_in_flight = Arc::clone(&in_flight);
-                        // Insert the handle before the task can finish; a late
-                        // insert would otherwise race the guard's removal.
-                        let handle = tokio::task::spawn_local(async move {
-                            let _guard = InFlightGuard {
-                                in_flight: task_in_flight,
-                                id,
-                            };
+                    Ok(Command::Task(future)) => {
+                        tokio::task::spawn_local(async move {
                             future.await;
                         });
-                        in_flight.insert(id, handle.abort_handle());
                     }
                     Err(_) => break,
                 },

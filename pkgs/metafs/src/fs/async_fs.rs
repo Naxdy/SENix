@@ -1031,9 +1031,9 @@ where
         Ok(Self { inner, pool })
     }
 
-    fn spawn_tracked(&self, id: RequestId, future: impl Future<Output = ()> + Send + 'static) {
+    fn spawn_tracked(&self, _id: RequestId, future: impl Future<Output = ()> + Send + 'static) {
         // A failed send means every executor is gone and the reply will drop.
-        let _ = self.pool.send(Command::Task(id, Box::pin(future)));
+        let _ = self.pool.send(Command::Task(Box::pin(future)));
     }
 }
 
