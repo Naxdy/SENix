@@ -585,9 +585,9 @@ impl MetaFs {
             entries.len().saturating_sub(2)
         );
         let listing = Arc::new(entries);
-        if listing.len() > LISTING_CHUNK {
-            // Small directories are rebuilt on the rare revisit; only listings
-            // spanning several replies are worth retaining.
+        if listing.len() > 2 {
+            // Caching from the initrd pass lets the post-switch relabel reuse
+            // the listings instead of reading every directory again.
             self.listings.insert(ino.0, Arc::clone(&listing));
         }
         Ok(listing)
