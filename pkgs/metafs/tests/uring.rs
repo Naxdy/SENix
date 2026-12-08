@@ -22,7 +22,7 @@ async fn uring_available() -> bool {
 
 #[test]
 fn syscalls_round_trip() {
-    let runtime = metafs::fs::uring::runtime::Runtime::new().unwrap();
+    let runtime = metafs::fs::uring::runtime::Runtime::new_with_timers().unwrap();
     runtime.block_on(async {
         if !uring_available().await {
             eprintln!("skipping: io_uring unavailable");

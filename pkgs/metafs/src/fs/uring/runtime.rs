@@ -15,9 +15,9 @@ use std::io;
 use std::num::NonZero;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 
-use async_channel::{Receiver, Sender};
 use fuser::Errno;
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::{LocalOptions, LocalRuntime};
@@ -55,15 +55,30 @@ impl Runtime {
     /// # Panics
     /// Panics if the ring descriptor cannot be registered with the reactor.
     pub fn new() -> io::Result<Self> {
+        Self::build(false)
+    }
+
+    /// Like [`new`](Self::new), with the time driver enabled for the tests.
+    #[doc(hidden)]
+    pub fn new_with_timers() -> io::Result<Self> {
+        Self::build(true)
+    }
+
+    fn build(timers: bool) -> io::Result<Self> {
         let driver = driver::local()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        if timers {
+            builder.enable_all();
+        } else {
+            builder.enable_io();
+        }
+        let runtime = builder
             .max_blocking_threads(128)
             .thread_stack_size(512 * 1024)
             .on_thread_park(|| {
-                // The park hook cannot propagate; a failed flush is retried on
-                // the next park (the SQEs stay queued).
-                let _ = driver::flush_local();
+                // It cannot propagate; a failed flush is retried on the next
+                // park (the SQEs stay queued).
+                let _ = driver::flush_local_and_dispatch();
             })
             .build_local(LocalOptions::default())?;
 
@@ -102,11 +117,12 @@ async fn drive_wakes(driver: AsyncFd<Handle>) {
 struct Worker {
     control: UnboundedSender<Control>,
     thread: JoinHandle<()>,
+    work: UnboundedSender<Command>,
 }
 
 pub(crate) struct RuntimePool {
     workers: Vec<Worker>,
-    work: Sender<Command>,
+    next: AtomicUsize,
 }
 
 impl RuntimePool {
@@ -120,14 +136,14 @@ impl RuntimePool {
     /// [`NonZero`] rules out.
     pub fn new<T: AsyncFs + 'static>(inner: &Arc<T>) -> io::Result<Self> {
         let count = thread::available_parallelism().map_or(1usize, NonZero::get);
-        let (work, work_rx) = async_channel::unbounded();
         let mut workers = Vec::with_capacity(count);
 
         for index in 0..count {
             let (control, control_rx) = mpsc::unbounded_channel();
             let (ready, ready_rx) = oneshot::channel();
             let thread_inner = Arc::clone(inner);
-            let thread_work = work_rx.clone();
+            let (work, work_rx) = mpsc::unbounded_channel();
+            let thread_work = work_rx;
             let thread = thread::Builder::new()
                 .name(format!("metafs-async-{index}"))
                 .spawn(move || {
@@ -138,10 +154,17 @@ impl RuntimePool {
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err(io::Error::from_raw_os_error(libc::EIO)),
             }
-            workers.push(Worker { control, thread });
+            workers.push(Worker {
+                control,
+                work,
+                thread,
+            });
         }
 
-        Ok(Self { workers, work })
+        Ok(Self {
+            workers,
+            next: AtomicUsize::new(0),
+        })
     }
 
     /// Forward a command to whichever worker is next to receive.
@@ -149,9 +172,17 @@ impl RuntimePool {
     /// # Errors
     /// Fails once every worker has gone away.
     pub(crate) fn send(&self, command: Command) -> io::Result<()> {
-        self.work
-            .try_send(command)
-            .map_err(|_| io::Error::from_raw_os_error(libc::EIO))
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        let mut pending = Some(command);
+        for offset in 0..self.workers.len() {
+            let worker = &self.workers[(start + offset) % self.workers.len()];
+            let command = pending.take().expect("command unused");
+            match worker.work.send(command) {
+                Ok(()) => return Ok(()),
+                Err(e) => pending = Some(e.0),
+            }
+        }
+        Err(io::Error::from_raw_os_error(libc::EIO))
     }
 
     /// Initialize every worker and report the capabilities once.
@@ -217,7 +248,7 @@ impl Drop for RuntimePool {
 /// destroyed.
 fn worker<T: AsyncFs + 'static>(
     mut control: UnboundedReceiver<Control>,
-    work: Receiver<Command>,
+    mut work: UnboundedReceiver<Command>,
     inner: Arc<T>,
     ready: oneshot::Sender<io::Result<()>>,
 ) {
@@ -245,12 +276,10 @@ fn worker<T: AsyncFs + 'static>(
                     None => break,
                 },
                 message = work.recv() => match message {
-                    Ok(Command::Task(future)) => {
-                        tokio::task::spawn_local(async move {
-                            future.await;
-                        });
+                    Some(Command::Task(future)) => {
+                        tokio::task::spawn_local(future);
                     }
-                    Err(_) => break,
+                    None => break,
                 },
             }
         }

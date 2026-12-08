@@ -14,6 +14,7 @@ use fuser::{
     OpenFlags, PollEvents, PollFlags, PollNotifier, RenameFlags, Request, RequestId, TimeOrNow,
     WriteFlags,
 };
+use futures::FutureExt;
 
 pub type Result<T, E = Errno> = std::result::Result<T, E>;
 
@@ -506,6 +507,19 @@ pub trait AsyncFs: Send + Sync {
         async { Err(Errno::ENOSYS) }
     }
 
+    /// Attribute cached for `ino`, if the implementation keeps one. The
+    /// adapter answers `getattr` from it without leaving the session thread.
+    fn cached_attr(&self, ino: INodeNo) -> Option<FileAttr> {
+        let _ = ino;
+        None
+    }
+
+    /// Cached inode and attribute for `name` under `parent`, if known.
+    fn cached_lookup(&self, parent: INodeNo, name: &OsStr) -> Option<(INodeNo, FileAttr)> {
+        let _ = (parent, name);
+        None
+    }
+
     fn setattr(
         &self,
         context: RequestContext,
@@ -766,6 +780,27 @@ pub trait AsyncFs: Send + Sync {
         async { Err(Errno::ENOSYS) }
     }
 
+    /// Serve `readdir` synchronously when every entry's kind is cached.
+    fn readdir_cached(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        builder: DirEntListBuilder<'_>,
+    ) -> Option<Result<()>> {
+        let _ = (ino, offset, builder);
+        None
+    }
+
+    /// Serve `readdirplus` synchronously when every entry's attribute is cached.
+    fn readdirplus_cached(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        builder: DirEntPlusListBuilder<'_>,
+    ) -> Option<Result<()>> {
+        let _ = (ino, offset, builder);
+        None
+    }
     fn releasedir(
         &self,
         context: RequestContext,
@@ -1037,6 +1072,14 @@ where
     }
 }
 
+fn reply_xattr(reply: fuser::ReplyXattr, result: Result<ResponseXattr>) {
+    match result {
+        Ok(ResponseXattr::Size(size)) => reply.size(size),
+        Ok(ResponseXattr::Data(data)) => reply.data(&data),
+        Err(e) => reply.error(e),
+    }
+}
+
 impl<T> Filesystem for TokioAdapter<T>
 where
     T: AsyncFs + 'static,
@@ -1060,15 +1103,20 @@ where
     // `fuser::ForgetOne` is private, so the trait's default `batch_forget`
     // (which forwards node by node to `forget`) is used.
     fn forget(&self, req: &Request, ino: INodeNo, nlookup: u64) {
-        let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        self.spawn_tracked(req.unique(), async move {
-            inner.forget(context, ino, nlookup).await;
-        });
+        let _ = self
+            .inner
+            .forget(req.into(), ino, nlookup)
+            .now_or_never()
+            .expect("forget future is ready");
     }
 
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEntry) {
         let context: RequestContext = req.into();
+        if let Some((ino, mut attr)) = self.inner.cached_lookup(parent, name) {
+            attr.ino = ino;
+            reply.entry(&super::TTL, &attr, Generation(0));
+            return;
+        }
         let inner = self.inner.clone();
         let name = name.to_os_string();
         self.spawn_tracked(req.unique(), async move {
@@ -1086,6 +1134,12 @@ where
         fh: Option<FileHandle>,
         reply: fuser::ReplyAttr,
     ) {
+        if let Some(attr) = self.inner.cached_attr(ino) {
+            let mut attr = attr;
+            attr.ino = ino;
+            reply.attr(&super::TTL, &attr);
+            return;
+        }
         let context: RequestContext = req.into();
         let inner = self.inner.clone();
         self.spawn_tracked(req.unique(), async move {
@@ -1385,25 +1439,19 @@ where
 
     fn flush(
         &self,
-        req: &Request,
+        _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         lock_owner: LockOwner,
         reply: fuser::ReplyEmpty,
     ) {
-        let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        self.spawn_tracked(req.unique(), async move {
-            match inner.flush(context, ino, fh, lock_owner).await {
-                Ok(_) => reply.ok(),
-                Err(e) => reply.error(e),
-            }
-        });
+        let _ = (ino, fh, lock_owner);
+        reply.ok();
     }
 
     fn release(
         &self,
-        req: &Request,
+        _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         flags: OpenFlags,
@@ -1411,46 +1459,33 @@ where
         flush: bool,
         reply: fuser::ReplyEmpty,
     ) {
-        let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        self.spawn_tracked(req.unique(), async move {
-            match inner
-                .release(context, ino, fh, flags, lock_owner, flush)
-                .await
-            {
-                Ok(_) => reply.ok(),
-                Err(e) => reply.error(e),
-            }
-        });
+        let _ = (ino, fh, flags, lock_owner, flush);
+        reply.ok();
     }
 
     fn fsync(
         &self,
-        req: &Request,
+        _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         datasync: bool,
         reply: fuser::ReplyEmpty,
     ) {
-        let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        self.spawn_tracked(req.unique(), async move {
-            match inner.fsync(context, ino, fh, datasync).await {
-                Ok(_) => reply.ok(),
-                Err(e) => reply.error(e),
-            }
-        });
+        let _ = (ino, fh, datasync);
+        reply.ok();
     }
 
-    fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
-        let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        self.spawn_tracked(req.unique(), async move {
-            match inner.opendir(context, ino, flags).await {
-                Ok(response) => reply.opened(response.fh, response.flags),
-                Err(e) => reply.error(e),
-            }
-        });
+    fn opendir(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
+        let context: RequestContext = _req.into();
+        match self
+            .inner
+            .opendir(context, ino, flags)
+            .now_or_never()
+            .expect("opendir future is ready")
+        {
+            Ok(response) => reply.opened(response.fh, response.flags),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn readdir(
@@ -1461,6 +1496,16 @@ where
         offset: u64,
         mut reply: fuser::ReplyDirectory,
     ) {
+        {
+            let builder = DirEntListBuilder::new(&mut reply);
+            if let Some(result) = self.inner.readdir_cached(ino, offset, builder) {
+                match result {
+                    Ok(()) => reply.ok(),
+                    Err(e) => reply.error(e),
+                }
+                return;
+            }
+        }
         let context: RequestContext = req.into();
         let inner = self.inner.clone();
         self.spawn_tracked(req.unique(), async move {
@@ -1480,6 +1525,16 @@ where
         offset: u64,
         mut reply: fuser::ReplyDirectoryPlus,
     ) {
+        {
+            let builder = DirEntPlusListBuilder::new(&mut reply);
+            if let Some(result) = self.inner.readdirplus_cached(ino, offset, builder) {
+                match result {
+                    Ok(()) => reply.ok(),
+                    Err(e) => reply.error(e),
+                }
+                return;
+            }
+        }
         let context: RequestContext = req.into();
         let inner = self.inner.clone();
         self.spawn_tracked(req.unique(), async move {
@@ -1493,38 +1548,26 @@ where
 
     fn releasedir(
         &self,
-        req: &Request,
+        _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         flags: OpenFlags,
         reply: fuser::ReplyEmpty,
     ) {
-        let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        self.spawn_tracked(req.unique(), async move {
-            match inner.releasedir(context, ino, fh, flags).await {
-                Ok(_) => reply.ok(),
-                Err(e) => reply.error(e),
-            }
-        });
+        let _ = (ino, fh, flags);
+        reply.ok();
     }
 
     fn fsyncdir(
         &self,
-        req: &Request,
+        _req: &Request,
         ino: INodeNo,
         fh: FileHandle,
         datasync: bool,
         reply: fuser::ReplyEmpty,
     ) {
-        let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        self.spawn_tracked(req.unique(), async move {
-            match inner.fsyncdir(context, ino, fh, datasync).await {
-                Ok(_) => reply.ok(),
-                Err(e) => reply.error(e),
-            }
-        });
+        let _ = (ino, fh, datasync);
+        reply.ok();
     }
 
     fn statfs(&self, req: &Request, ino: INodeNo, reply: fuser::ReplyStatfs) {
@@ -1558,18 +1601,22 @@ where
         reply: fuser::ReplyEmpty,
     ) {
         let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        let name = name.to_os_string();
-        let value = value.to_vec();
-        self.spawn_tracked(req.unique(), async move {
-            match inner
-                .setxattr(context, ino, name, value, flags, position)
-                .await
-            {
-                Ok(_) => reply.ok(),
-                Err(e) => reply.error(e),
-            }
-        });
+        match self
+            .inner
+            .setxattr(
+                context,
+                ino,
+                name.to_os_string(),
+                value.to_vec(),
+                flags,
+                position,
+            )
+            .now_or_never()
+            .expect("xattr future is ready")
+        {
+            Ok(_) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn getxattr(
@@ -1581,39 +1628,35 @@ where
         reply: fuser::ReplyXattr,
     ) {
         let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        let name = name.to_os_string();
-        self.spawn_tracked(req.unique(), async move {
-            match inner.getxattr(context, ino, name, size).await {
-                Ok(ResponseXattr::Size(size)) => reply.size(size),
-                Ok(ResponseXattr::Data(data)) => reply.data(&data),
-                Err(e) => reply.error(e),
-            }
-        });
+        let result = self
+            .inner
+            .getxattr(context, ino, name.to_os_string(), size)
+            .now_or_never()
+            .expect("xattr future is ready");
+        reply_xattr(reply, result);
     }
 
     fn listxattr(&self, req: &Request, ino: INodeNo, size: u32, reply: fuser::ReplyXattr) {
         let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        self.spawn_tracked(req.unique(), async move {
-            match inner.listxattr(context, ino, size).await {
-                Ok(ResponseXattr::Size(size)) => reply.size(size),
-                Ok(ResponseXattr::Data(data)) => reply.data(&data),
-                Err(e) => reply.error(e),
-            }
-        });
+        let result = self
+            .inner
+            .listxattr(context, ino, size)
+            .now_or_never()
+            .expect("xattr future is ready");
+        reply_xattr(reply, result);
     }
 
     fn removexattr(&self, req: &Request, ino: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
         let context: RequestContext = req.into();
-        let inner = self.inner.clone();
-        let name = name.to_os_string();
-        self.spawn_tracked(req.unique(), async move {
-            match inner.removexattr(context, ino, name).await {
-                Ok(_) => reply.ok(),
-                Err(e) => reply.error(e),
-            }
-        });
+        match self
+            .inner
+            .removexattr(context, ino, name.to_os_string())
+            .now_or_never()
+            .expect("xattr future is ready")
+        {
+            Ok(_) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn access(&self, req: &Request, ino: INodeNo, mask: AccessFlags, reply: fuser::ReplyEmpty) {

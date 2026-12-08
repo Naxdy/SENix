@@ -323,6 +323,17 @@ impl Drop for Driver {
 
 /// Flush the current thread's queued submissions. Used from the runtime's park
 /// hook; a missing driver (nothing was ever submitted) is a no-op.
-pub(crate) fn flush_local() -> io::Result<()> {
-    DRIVER.with(|slot| slot.borrow().as_ref().map_or(Ok(()), Handle::flush))
+///
+/// Completions that are already available are drained immediately, so the
+/// executor does not have to take another wake-up round trip to poll them.
+pub(crate) fn flush_local_and_dispatch() -> io::Result<()> {
+    DRIVER.with(|slot| {
+        let slot = slot.borrow();
+        let Some(handle) = slot.as_ref() else {
+            return Ok(());
+        };
+        handle.flush()?;
+        handle.dispatch();
+        Ok(())
+    })
 }

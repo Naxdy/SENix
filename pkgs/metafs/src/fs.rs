@@ -60,7 +60,7 @@ use self::async_fs::{
 use crate::xattrs::{SetError, XattrStore};
 
 /// How long the kernel may cache lookups and attributes.
-const TTL: Duration = Duration::from_secs(1);
+pub(crate) const TTL: Duration = Duration::from_secs(1);
 
 /// Entries an attribute chunk resolves before the reply is replayed.
 const LISTING_CHUNK: usize = 16;
@@ -550,27 +550,14 @@ impl MetaFs {
             }
         };
 
-        // `getdents` has no io_uring opcode. Enumerate on a blocking worker so
-        // the executor keeps answering other requests.
-        let worker_path = dir_path.clone();
-        let raw = tokio::task::spawn_blocking(move || -> io::Result<Vec<_>> {
-            let mut reader = Dir::from_fd(file.into()).map_err(io::Error::from)?;
-            let mut raw = Vec::new();
-            for child in reader.iter() {
-                let child = child.map_err(io::Error::from)?;
-                let name = OsStr::from_bytes(child.file_name().to_bytes()).to_os_string();
-                raw.push((name, child.file_type().map(Self::file_type)));
-            }
-            Ok(raw)
-        })
-        .await
-        .unwrap_or_else(|e| {
-            error!(
-                "metafs: read_dir {} worker failed: {e}",
-                worker_path.display()
-            );
-            Err(io::Error::from_raw_os_error(libc::EIO))
-        })?;
+        // `getdents` has no io_uring opcode; enumerate inline.
+        let mut reader = Dir::from_fd(file.into()).map_err(io::Error::from)?;
+        let mut raw = Vec::new();
+        for child in reader.iter() {
+            let child = child.map_err(io::Error::from)?;
+            let name = OsStr::from_bytes(child.file_name().to_bytes()).to_os_string();
+            raw.push((name, child.file_type().map(Self::file_type)));
+        }
 
         for (name, kind) in raw {
             let child_path = Self::join(&dir_path, &name);
@@ -670,6 +657,9 @@ impl MetaFs {
                 attr.ino = INodeNo(entry.ino);
                 let _ = entry.kind.set(attr.kind);
                 let _ = entry.attr.set(attr);
+                if let Some(node) = self.inodes.get_mut(&entry.ino) {
+                    let _ = node.attr.set(attr);
+                }
                 Ok::<(), io::Error>(())
             });
         }
@@ -743,6 +733,17 @@ impl AsyncFs for MetaFs {
             .await
             .map(|attr| ResponseAttr::new(TTL, attr))
             .map_err(Into::into)
+    }
+
+    fn cached_attr(&self, ino: INodeNo) -> Option<FileAttr> {
+        self.inodes
+            .get(&ino.0)
+            .and_then(|node| node.attr.get().copied())
+    }
+
+    fn cached_lookup(&self, parent: INodeNo, name: &OsStr) -> Option<(INodeNo, FileAttr)> {
+        let ino = INodeNo(self.ino_for(parent.0, name));
+        self.cached_attr(ino).map(|attr| (ino, attr))
     }
 
     async fn setattr(
@@ -1378,6 +1379,66 @@ impl AsyncFs for MetaFs {
         Ok(())
     }
 
+    fn readdir_cached(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        mut builder: DirEntListBuilder<'_>,
+    ) -> Option<Result<()>> {
+        let listing = self.listings.get(&ino.0)?;
+        let entries = &listing[..];
+        let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
+        let mut served = false;
+        while index < entries.len() {
+            let entry = &entries[index];
+            let Some(kind) = entry.kind.get() else {
+                if served {
+                    break;
+                }
+                return None;
+            };
+            served = true;
+            if builder.add(INodeNo(entry.ino), (index + 1) as u64, *kind, &entry.name) {
+                break;
+            }
+            index += 1;
+        }
+        Some(Ok(()))
+    }
+
+    fn readdirplus_cached(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        mut builder: DirEntPlusListBuilder<'_>,
+    ) -> Option<Result<()>> {
+        let listing = self.listings.get(&ino.0)?;
+        let entries = &listing[..];
+        let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
+        let mut served = false;
+        while index < entries.len() {
+            let entry = &entries[index];
+            let Some(attr) = entry.attr.get() else {
+                if served {
+                    break;
+                }
+                return None;
+            };
+            served = true;
+            if builder.add(
+                INodeNo(entry.ino),
+                (index + 1) as u64,
+                &entry.name,
+                &TTL,
+                attr,
+                Generation(0),
+            ) {
+                break;
+            }
+            index += 1;
+        }
+        Some(Ok(()))
+    }
     fn releasedir(
         &self,
         _context: RequestContext,
