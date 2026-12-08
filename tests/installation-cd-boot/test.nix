@@ -94,6 +94,7 @@ testers.runNixOSTest {
     # python
     ''
       import datetime as dt
+      import re
 
       # Printed by the test-only `senix-switchroot-marker` service as soon as
       # the host system runs. Everything before it was logged by the initrd.
@@ -119,6 +120,19 @@ testers.runNixOSTest {
       with subtest("report post-switch boot time"):
           machine.wait_for_console_text("SENIX-READY", timeout=dt.timedelta(minutes=5))
           console_log = machine.get_console_log()
+
+          relabel_line = next(
+              line
+              for line in console_log.splitlines()
+              if "additional files" in line and "Relabeled /dev/" in line
+          )
+          match = re.search(r" in (?:(\d+)min )?([0-9.]+)(m?s)", relabel_line)
+          assert match, f"no duration in {relabel_line!r}"
+          relabel = int(match.group(1) or 0) * 60 + float(match.group(2)) / (
+              1000 if match.group(3) == "ms" else 1
+          )
+          print(f"[senix] store relabel: {relabel:.1f}s")
+          assert relabel < 90, f"store relabel took {relabel:.1f}s (budget 90s)"
 
           def marker_seconds(marker: str) -> float:
               for line in console_log.splitlines():
