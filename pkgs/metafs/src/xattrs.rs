@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Keys;
 use std::ffi::{OsStr, OsString};
+use std::sync::Arc;
 
 use dashmap::DashMap;
 use dashmap::mapref::one::Ref;
@@ -28,6 +29,7 @@ pub enum SetError {
     NoAttribute,
 }
 
+type Attrs = BTreeMap<OsString, Arc<Vec<u8>>>;
 /// Concurrent, in-memory mapping of inode numbers to their extended attributes.
 ///
 /// Values are stored as raw bytes, exactly as handed in by the kernel. Names
@@ -37,7 +39,7 @@ pub enum SetError {
 /// order.
 #[derive(Default)]
 pub struct XattrStore {
-    by_inode: DashMap<u64, BTreeMap<OsString, Vec<u8>>>,
+    by_inode: DashMap<u64, Attrs>,
 }
 
 /// Iterator over one inode's attribute names.
@@ -47,17 +49,17 @@ pub struct XattrStore {
 /// and the guard keeps the shard read-locked, so the target does not move.
 #[derive(Debug)]
 pub struct List<'a> {
-    keys: Option<Keys<'a, OsString, Vec<u8>>>,
-    _guard: Option<Ref<'a, u64, BTreeMap<OsString, Vec<u8>>>>,
+    keys: Option<Keys<'a, OsString, Arc<Vec<u8>>>>,
+    _guard: Option<Ref<'a, u64, Attrs>>,
 }
 
 impl<'a> List<'a> {
-    fn new(guard: Option<Ref<'a, u64, BTreeMap<OsString, Vec<u8>>>>) -> Self {
+    fn new(guard: Option<Ref<'a, u64, Attrs>>) -> Self {
         let keys = guard.as_ref().map(|mapref| {
             let ptr = std::ptr::from_ref(&**mapref);
             // SAFETY: `mapref` borrows the map for `'a`; the guard keeps it
             // alive and read-locked for as long as `keys` exists.
-            let map: &'a BTreeMap<OsString, Vec<u8>> = unsafe { &*ptr };
+            let map: &'a Attrs = unsafe { &*ptr };
             map.keys()
         });
         Self {
@@ -111,7 +113,7 @@ impl XattrStore {
             return Err(SetError::NoAttribute);
         }
 
-        attrs.insert(name, value);
+        attrs.insert(name, Arc::new(value));
         // Release the shard lock as soon as the mutation is done.
         drop(attrs);
         Ok(())
@@ -119,7 +121,7 @@ impl XattrStore {
 
     /// Return a copy of the value stored for `name` on `ino`, if any.
     #[must_use]
-    pub fn get(&self, ino: u64, name: &OsStr) -> Option<Vec<u8>> {
+    pub fn get(&self, ino: u64, name: &OsStr) -> Option<Arc<Vec<u8>>> {
         self.by_inode
             .get(&ino)
             .and_then(|attrs| attrs.get(name).cloned())
@@ -172,7 +174,9 @@ mod tests {
             .set(7, name("user.color"), b"red".to_vec(), 0)
             .unwrap();
         assert_eq!(
-            store.get(7, name("user.color").as_os_str()),
+            store
+                .get(7, name("user.color").as_os_str())
+                .map(|v| v.to_vec()),
             Some(b"red".to_vec())
         );
         assert_eq!(store.get(8, name("user.color").as_os_str()), None);
@@ -188,7 +192,9 @@ mod tests {
             .set(7, name("user.color"), b"blue".to_vec(), 0)
             .unwrap();
         assert_eq!(
-            store.get(7, name("user.color").as_os_str()),
+            store
+                .get(7, name("user.color").as_os_str())
+                .map(|v| v.to_vec()),
             Some(b"blue".to_vec())
         );
     }
@@ -215,7 +221,9 @@ mod tests {
             .set(7, name("user.color"), b"blue".to_vec(), SETXATTR_REPLACE)
             .unwrap();
         assert_eq!(
-            store.get(7, name("user.color").as_os_str()),
+            store
+                .get(7, name("user.color").as_os_str())
+                .map(|v| v.to_vec()),
             Some(b"blue".to_vec())
         );
     }
@@ -268,7 +276,10 @@ mod tests {
         let weird = OsString::from_vec(b"user.\xff\xfe".to_vec());
         let bytes = vec![0u8, 159, 146, 150, 0xff];
         store.set(7, weird.clone(), bytes.clone(), 0).unwrap();
-        assert_eq!(store.get(7, weird.as_os_str()), Some(bytes));
+        assert_eq!(
+            store.get(7, weird.as_os_str()).map(|v| v.to_vec()),
+            Some(bytes)
+        );
         assert_eq!(
             store.list(7).map(OsString::from).collect::<Vec<_>>(),
             vec![weird]

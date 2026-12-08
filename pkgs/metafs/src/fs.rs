@@ -1485,7 +1485,7 @@ impl AsyncFs for MetaFs {
                 buf.extend_from_slice(name.as_encoded_bytes());
                 buf.push(0);
             }
-            Ok(ResponseXattr::data(buf))
+            Ok(ResponseXattr::data(Arc::new(buf)))
         })
     }
 

@@ -177,7 +177,7 @@ pub enum ResponseXattr {
     /// The attribute's length, for a `size == 0` query.
     Size(u32),
     /// The attribute's value.
-    Data(Vec<u8>),
+    Data(Arc<Vec<u8>>),
 }
 
 impl ResponseXattr {
@@ -187,7 +187,7 @@ impl ResponseXattr {
     }
 
     #[must_use]
-    pub const fn data(data: Vec<u8>) -> Self {
+    pub const fn data(data: Arc<Vec<u8>>) -> Self {
         Self::Data(data)
     }
 }
