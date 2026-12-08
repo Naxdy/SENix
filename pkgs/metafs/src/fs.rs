@@ -83,6 +83,8 @@ struct Node {
     path: PathBuf,
     /// Overlay inode number of the parent directory.
     parent: u64,
+    /// Last attribute set seen for this inode.
+    attr: OnceLock<FileAttr>,
 }
 
 /// A faithful pass-through filesystem with in-memory extended attributes.
@@ -293,6 +295,7 @@ impl MetaFs {
             self.inodes.entry(ino.0).or_insert(Node {
                 path,
                 parent: parent.0,
+                attr: OnceLock::new(),
             });
         }
     }
@@ -449,6 +452,9 @@ impl MetaFs {
         let mut attr = self.build_attr(&path).await?;
         attr.ino = INodeNo(self.ino_for(parent.0, name));
         self.remember(attr.ino, path, parent);
+        if let Some(node) = self.inodes.get_mut(&attr.ino.0) {
+            let _ = node.attr.set(attr);
+        }
         self.listings.remove(&parent.0);
         Ok(attr)
     }
@@ -705,11 +711,22 @@ impl AsyncFs for MetaFs {
             return Err(Errno::ENOENT);
         };
         let path = Self::join(&parent_path, &name);
+        let ino = INodeNo(self.ino_for(parent.0, &name));
+        if let Some(node) = self.inodes.get(&ino.0)
+            && let Some(attr) = node.attr.get().copied()
+        {
+            let mut attr = attr;
+            attr.ino = ino;
+            return Ok(ResponseEntry::new(TTL, attr, Generation(0)));
+        }
         match self.build_attr(&path).await {
             Ok(mut attr) => {
                 // Assign the per-path overlay inode, never the backing ino.
-                attr.ino = INodeNo(self.ino_for(parent.0, &name));
+                attr.ino = ino;
                 self.remember(attr.ino, path, parent);
+                if let Some(node) = self.inodes.get_mut(&ino.0) {
+                    let _ = node.attr.set(attr);
+                }
                 Ok(ResponseEntry::new(TTL, attr, Generation(0)))
             }
             Err(e) => Err(e.into()),
@@ -805,7 +822,12 @@ impl AsyncFs for MetaFs {
             return Err(e.into());
         }
         match self.build_attr(&path).await {
-            Ok(attr) => Ok(ResponseAttr::new(TTL, attr)),
+            Ok(attr) => {
+                if let Some(node) = self.inodes.get_mut(&ino.0) {
+                    let _ = node.attr.set(attr);
+                }
+                Ok(ResponseAttr::new(TTL, attr))
+            }
             Err(e) => Err(e.into()),
         }
     }
