@@ -41,13 +41,15 @@ use fuser::{
     INodeNo, InitFlags, IoctlFlags, LockOwner, OpenAccMode, OpenFlags, RenameFlags, TimeOrNow,
     WriteFlags,
 };
-use futures::future::join_all;
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use log::{debug, error};
 use nix::dir::{Dir, Type};
 use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::stat::{FchmodatFlags, FileStat, Mode, UtimensatFlags};
 use nix::sys::time::TimeSpec;
 use nix::unistd::{Gid, Uid, UnlinkatFlags};
+use std::ops::Range;
 use std::time::UNIX_EPOCH;
 
 use self::async_fs::{
@@ -60,8 +62,8 @@ use crate::xattrs::{SetError, XattrStore};
 /// How long the kernel may cache lookups and attributes.
 const TTL: Duration = Duration::from_secs(1);
 
-/// Maximum entries an attribute batch resolves before the reply is replayed.
-const LISTING_BATCH: usize = 64;
+/// Entries an attribute chunk resolves before the reply is replayed.
+const LISTING_CHUNK: usize = 16;
 
 /// A single entry of a cached directory listing.
 ///
@@ -542,14 +544,29 @@ impl MetaFs {
             }
         };
 
-        // `getdents` has no io_uring opcode. It runs inline (it is fast, and the
-        // per-entry attribute cost is what gets batched below); keeping it off
-        // the blocking pool avoids hundreds of blocking threads.
-        let mut reader = Dir::from_fd(file.into()).map_err(io::Error::from)?;
-        for child in reader.iter() {
-            let child = child.map_err(io::Error::from)?;
-            let name = OsStr::from_bytes(child.file_name().to_bytes()).to_os_string();
-            let kind = child.file_type().map(Self::file_type);
+        // `getdents` has no io_uring opcode. Enumerate on a blocking worker so
+        // the executor keeps answering other requests.
+        let worker_path = dir_path.clone();
+        let raw = tokio::task::spawn_blocking(move || -> io::Result<Vec<_>> {
+            let mut reader = Dir::from_fd(file.into()).map_err(io::Error::from)?;
+            let mut raw = Vec::new();
+            for child in reader.iter() {
+                let child = child.map_err(io::Error::from)?;
+                let name = OsStr::from_bytes(child.file_name().to_bytes()).to_os_string();
+                raw.push((name, child.file_type().map(Self::file_type)));
+            }
+            Ok(raw)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            error!(
+                "metafs: read_dir {} worker failed: {e}",
+                worker_path.display()
+            );
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })?;
+
+        for (name, kind) in raw {
             let child_path = Self::join(&dir_path, &name);
             // Per-path overlay inode, consistent with `lookup`.
             let child_ino = self.ino_for(ino.0, &name);
@@ -569,7 +586,7 @@ impl MetaFs {
         );
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let listing = Arc::new(entries);
-        if listing.len() > LISTING_BATCH {
+        if listing.len() > LISTING_CHUNK {
             // Small directories are rebuilt on the rare revisit; only listings
             // spanning several replies are worth retaining.
             self.listings.insert(ino.0, Arc::clone(&listing));
@@ -577,69 +594,81 @@ impl MetaFs {
         Ok(listing)
     }
 
-    /// Resolve unknown entry kinds in one batch of statx submissions.
-    async fn resolve_kinds(&self, ino: INodeNo, entries: &[&ListingEntry]) -> io::Result<()> {
+    /// Resolve unknown entry kinds in one bounded chunk.
+    async fn resolve_kinds(
+        &self,
+        ino: INodeNo,
+        listing: &[ListingEntry],
+        range: Range<usize>,
+    ) -> io::Result<()> {
         let Some((dir_path, parent_path, _)) = self.listing_paths(ino) else {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 format!("no path for inode {ino}"),
             ));
         };
-        let futures = entries
-            .iter()
-            .filter(|entry| entry.kind.get().is_none())
-            .map(|entry| {
-                let path = if entry.name.as_os_str() == OsStr::new(".") {
-                    dir_path.clone()
-                } else if entry.name.as_os_str() == OsStr::new("..") {
-                    parent_path.clone()
-                } else {
-                    Self::join(&dir_path, &entry.name)
-                };
-                async move {
-                    let st =
-                        uring::fstatat(self.dir(), &path, AtFlags::AT_SYMLINK_NOFOLLOW).await?;
-                    let attr = FileAttr::from_stat(&st)?;
-                    let _ = entry.kind.set(attr.kind);
-                    Ok::<(), io::Error>(())
-                }
+        let mut futures = FuturesUnordered::new();
+        for index in range {
+            let entry = &listing[index];
+            if entry.kind.get().is_some() {
+                continue;
+            }
+            let path = if entry.name.as_os_str() == OsStr::new(".") {
+                dir_path.clone()
+            } else if entry.name.as_os_str() == OsStr::new("..") {
+                parent_path.clone()
+            } else {
+                Self::join(&dir_path, &entry.name)
+            };
+            futures.push(async move {
+                let st = uring::fstatat(self.dir(), &path, AtFlags::AT_SYMLINK_NOFOLLOW).await?;
+                let attr = FileAttr::from_stat(&st)?;
+                let _ = entry.kind.set(attr.kind);
+                Ok::<(), io::Error>(())
             });
-        for result in join_all(futures).await {
+        }
+        while let Some(result) = futures.next().await {
             result?;
         }
         Ok(())
     }
 
-    /// Resolve missing attributes for a reply window in one statx batch.
-    async fn resolve_attrs(&self, ino: INodeNo, entries: &[&ListingEntry]) -> io::Result<()> {
+    /// Resolve missing attributes for one bounded chunk.
+    async fn resolve_attrs(
+        &self,
+        ino: INodeNo,
+        listing: &[ListingEntry],
+        range: Range<usize>,
+    ) -> io::Result<()> {
         let Some((dir_path, parent_path, _)) = self.listing_paths(ino) else {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
                 format!("no path for inode {ino}"),
             ));
         };
-        let futures = entries
-            .iter()
-            .filter(|entry| entry.attr.get().is_none())
-            .map(|entry| {
-                let path = if entry.name.as_os_str() == OsStr::new(".") {
-                    dir_path.clone()
-                } else if entry.name.as_os_str() == OsStr::new("..") {
-                    parent_path.clone()
-                } else {
-                    Self::join(&dir_path, &entry.name)
-                };
-                async move {
-                    let st =
-                        uring::fstatat(self.dir(), &path, AtFlags::AT_SYMLINK_NOFOLLOW).await?;
-                    let mut attr = FileAttr::from_stat(&st)?;
-                    attr.ino = INodeNo(entry.ino);
-                    let _ = entry.kind.set(attr.kind);
-                    let _ = entry.attr.set(attr);
-                    Ok::<(), io::Error>(())
-                }
+        let mut futures = FuturesUnordered::new();
+        for index in range {
+            let entry = &listing[index];
+            if entry.attr.get().is_some() {
+                continue;
+            }
+            let path = if entry.name.as_os_str() == OsStr::new(".") {
+                dir_path.clone()
+            } else if entry.name.as_os_str() == OsStr::new("..") {
+                parent_path.clone()
+            } else {
+                Self::join(&dir_path, &entry.name)
+            };
+            futures.push(async move {
+                let st = uring::fstatat(self.dir(), &path, AtFlags::AT_SYMLINK_NOFOLLOW).await?;
+                let mut attr = FileAttr::from_stat(&st)?;
+                attr.ino = INodeNo(entry.ino);
+                let _ = entry.kind.set(attr.kind);
+                let _ = entry.attr.set(attr);
+                Ok::<(), io::Error>(())
             });
-        for result in join_all(futures).await {
+        }
+        while let Some(result) = futures.next().await {
             result?;
         }
         Ok(())
@@ -1279,18 +1308,22 @@ impl AsyncFs for MetaFs {
         mut builder: DirEntListBuilder<'_>,
     ) -> Result<()> {
         let listing = self.dir_listing(ino).await?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        let window: Vec<&ListingEntry> = listing.iter().skip(start).take(LISTING_BATCH).collect();
-        self.resolve_kinds(ino, &window).await?;
-        for (i, entry) in listing.iter().enumerate().skip(start).take(LISTING_BATCH) {
-            let kind = entry.kind.get().copied().expect("kind resolved for reply");
-            if builder.add(INodeNo(entry.ino), (i + 1) as u64, kind, &entry.name) {
-                break;
+        let entries = &listing[..];
+        let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
+        'outer: while index < entries.len() {
+            let end = usize::min(index + LISTING_CHUNK, entries.len());
+            self.resolve_kinds(ino, entries, index..end).await?;
+            for (offset, entry) in entries[index..end].iter().enumerate() {
+                let position = index + offset;
+                let kind = entry.kind.get().copied().expect("kind resolved for reply");
+                if builder.add(INodeNo(entry.ino), (position + 1) as u64, kind, &entry.name) {
+                    break 'outer;
+                }
             }
+            index = end;
         }
         Ok(())
     }
-
     async fn readdirplus(
         &self,
         _context: RequestContext,
@@ -1300,21 +1333,26 @@ impl AsyncFs for MetaFs {
         mut builder: DirEntPlusListBuilder<'_>,
     ) -> Result<()> {
         let listing = self.dir_listing(ino).await?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        let window: Vec<&ListingEntry> = listing.iter().skip(start).take(LISTING_BATCH).collect();
-        self.resolve_attrs(ino, &window).await?;
-        for (i, entry) in listing.iter().enumerate().skip(start).take(LISTING_BATCH) {
-            let attr = entry.attr.get().expect("attribute resolved for reply");
-            if builder.add(
-                INodeNo(entry.ino),
-                (i + 1) as u64,
-                &entry.name,
-                &TTL,
-                attr,
-                Generation(0),
-            ) {
-                break;
+        let entries = &listing[..];
+        let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
+        'outer: while index < entries.len() {
+            let end = usize::min(index + LISTING_CHUNK, entries.len());
+            self.resolve_attrs(ino, entries, index..end).await?;
+            for (offset, entry) in entries[index..end].iter().enumerate() {
+                let position = index + offset;
+                let attr = entry.attr.get().expect("attribute resolved for reply");
+                if builder.add(
+                    INodeNo(entry.ino),
+                    (position + 1) as u64,
+                    &entry.name,
+                    &TTL,
+                    attr,
+                    Generation(0),
+                ) {
+                    break 'outer;
+                }
             }
+            index = end;
         }
         Ok(())
     }
