@@ -584,7 +584,6 @@ impl MetaFs {
             dir_path.display(),
             entries.len().saturating_sub(2)
         );
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
         let listing = Arc::new(entries);
         if listing.len() > LISTING_CHUNK {
             // Small directories are rebuilt on the rare revisit; only listings
