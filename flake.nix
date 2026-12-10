@@ -182,6 +182,15 @@
             nixpkgsSrc = pkgs.path;
             senixFlake = self;
           };
+
+          installation-cd-boot-bare-store =
+            pkgs.callPackage ./tests/installation-cd-boot-bare-store/test.nix
+              {
+                inherit system;
+                nixosLib = nixpkgs.lib;
+                nixpkgsSrc = pkgs.path;
+                senixFlake = self;
+              };
         }
       );
     };
