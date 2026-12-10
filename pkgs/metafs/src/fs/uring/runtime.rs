@@ -117,12 +117,11 @@ async fn drive_wakes(driver: AsyncFd<Handle>) {
 struct Worker {
     control: UnboundedSender<Control>,
     thread: JoinHandle<()>,
-    work: UnboundedSender<Command>,
 }
 
 pub(crate) struct RuntimePool {
     workers: Vec<Worker>,
-    next: AtomicUsize,
+    sender: async_channel::Sender<Command>,
 }
 
 impl RuntimePool {
@@ -138,12 +137,13 @@ impl RuntimePool {
         let count = thread::available_parallelism().map_or(1usize, NonZero::get);
         let mut workers = Vec::with_capacity(count);
 
+        let (work, work_rx) = async_channel::unbounded();
+
         for index in 0..count {
             let (control, control_rx) = mpsc::unbounded_channel();
             let (ready, ready_rx) = oneshot::channel();
             let thread_inner = Arc::clone(inner);
-            let (work, work_rx) = mpsc::unbounded_channel();
-            let thread_work = work_rx;
+            let thread_work = work_rx.clone();
             let thread = thread::Builder::new()
                 .name(format!("metafs-async-{index}"))
                 .spawn(move || {
@@ -154,16 +154,12 @@ impl RuntimePool {
                 Ok(Err(e)) => return Err(e),
                 Err(_) => return Err(io::Error::from_raw_os_error(libc::EIO)),
             }
-            workers.push(Worker {
-                control,
-                work,
-                thread,
-            });
+            workers.push(Worker { control, thread });
         }
 
         Ok(Self {
             workers,
-            next: AtomicUsize::new(0),
+            sender: work,
         })
     }
 
@@ -172,17 +168,11 @@ impl RuntimePool {
     /// # Errors
     /// Fails once every worker has gone away.
     pub(crate) fn send(&self, command: Command) -> io::Result<()> {
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        let mut pending = Some(command);
-        for offset in 0..self.workers.len() {
-            let worker = &self.workers[(start + offset) % self.workers.len()];
-            let command = pending.take().expect("command unused");
-            match worker.work.send(command) {
-                Ok(()) => return Ok(()),
-                Err(e) => pending = Some(e.0),
-            }
+        if self.sender.send_blocking(command).is_err() {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        } else {
+            Ok(())
         }
-        Err(io::Error::from_raw_os_error(libc::EIO))
     }
 
     /// Initialize every worker and report the capabilities once.
@@ -248,7 +238,7 @@ impl Drop for RuntimePool {
 /// destroyed.
 fn worker<T: AsyncFs + 'static>(
     mut control: UnboundedReceiver<Control>,
-    mut work: UnboundedReceiver<Command>,
+    work: async_channel::Receiver<Command>,
     inner: Arc<T>,
     ready: oneshot::Sender<io::Result<()>>,
 ) {
@@ -276,10 +266,10 @@ fn worker<T: AsyncFs + 'static>(
                     None => break,
                 },
                 message = work.recv() => match message {
-                    Some(Command::Task(future)) => {
+                    Ok(Command::Task(future)) => {
                         tokio::task::spawn_local(future);
                     }
-                    None => break,
+                    Err(_) => break,
                 },
             }
         }
