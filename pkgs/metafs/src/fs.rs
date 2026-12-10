@@ -599,7 +599,7 @@ impl MetaFs {
                 format!("no path for inode {ino}"),
             ));
         };
-        let mut futures = FuturesUnordered::new();
+        let futures = FuturesUnordered::new();
         for index in range {
             let entry = &listing[index];
             if entry.kind.get().is_some() {
@@ -619,9 +619,11 @@ impl MetaFs {
                 Ok::<(), io::Error>(())
             });
         }
-        while let Some(result) = futures.next().await {
-            result?;
-        }
+        futures
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(())
     }
 
@@ -638,7 +640,7 @@ impl MetaFs {
                 format!("no path for inode {ino}"),
             ));
         };
-        let mut futures = FuturesUnordered::new();
+        let futures = FuturesUnordered::new();
         for index in range {
             let entry = &listing[index];
             if entry.attr.get().is_some() {
@@ -663,9 +665,11 @@ impl MetaFs {
                 Ok::<(), io::Error>(())
             });
         }
-        while let Some(result) = futures.next().await {
-            result?;
-        }
+        futures
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(())
     }
 }
