@@ -386,6 +386,12 @@
       type systemd_user_unit_t;
     ')
 
+    # `systemd-user-runtime-dir` owns `/run/user/<uid>`; it enumerates the
+    # `units` subdirectory it created (`mkdir_label()`) and removes it again
+    # when the runtime directory is torn down.
+    allow systemd_user_runtime_dir_t systemd_user_unit_t:dir list_dir_perms;
+    allow systemd_user_runtime_dir_t systemd_user_unit_t:dir rmdir;
+
     # The user manager (`systemd --user`, a member of
     # `systemd_user_session_type`) owns its unit state directory
     # `/run/user/<uid>/systemd/units`: `manager_new()` creates it with
