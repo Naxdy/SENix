@@ -106,9 +106,6 @@ pub struct MetaFs {
     source_fd: File,
     /// The backing directory as given on the command line, for [`Self::reopen`].
     source: PathBuf,
-    /// Count of FUSE requests served (diagnostics: reveals whether the kernel
-    /// is still routing requests to us after an initrd root switch).
-    requests: Arc<AtomicU64>,
     /// Overlay inode number -> underlying (working-directory-relative) path /
     /// parent overlay inode.
     ///
@@ -251,7 +248,6 @@ impl MetaFs {
         Ok(Self {
             source_fd,
             source: source.to_path_buf(),
-            requests: Arc::new(AtomicU64::new(0)),
             inodes: DashMap::new(),
             next_ino: AtomicU64::new(2),
             path_inos: DashMap::new(),
@@ -705,8 +701,6 @@ impl AsyncFs for MetaFs {
         parent: INodeNo,
         name: OsString,
     ) -> Result<ResponseEntry> {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-
         #[cfg(feature = "slow-lookup")]
         if name.as_os_str() == OsStr::new(SLOW_LOOKUP_NAME) {
             tokio::time::sleep(Duration::from_secs(5)).await;
