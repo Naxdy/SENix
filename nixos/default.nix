@@ -979,6 +979,8 @@ in
             Restart = "on-failure";
             RestartSec = "5s";
             TimeoutStartSec = "30s";
+            OOMScoreAdjust = -1000;
+            ManagedOOMPreference = "omit";
           };
           unitConfig = {
             StartLimitBurst = 5;
