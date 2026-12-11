@@ -403,6 +403,11 @@ impl ForgetNode {
     pub const fn new(inode: INodeNo, nlookup: u64) -> Self {
         Self { inode, nlookup }
     }
+
+    #[must_use]
+    pub const fn ino(&self) -> INodeNo {
+        self.inode
+    }
 }
 
 /// Standard request context for all filesystem operations

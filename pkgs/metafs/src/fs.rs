@@ -1420,7 +1420,7 @@ impl AsyncFs for MetaFs {
         offset: u64,
         mut builder: DirEntListBuilder<'_>,
     ) -> Option<Result<()>> {
-        let listing = self.listings.get(&ino.0)?;
+        let listing = Arc::clone(&*self.listings.get(&ino.0)?);
         let entries = &listing[..];
         let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
         let mut served = false;
@@ -1447,7 +1447,7 @@ impl AsyncFs for MetaFs {
         offset: u64,
         mut builder: DirEntPlusListBuilder<'_>,
     ) -> Option<Result<()>> {
-        let listing = self.listings.get(&ino.0)?;
+        let listing = Arc::clone(&*self.listings.get(&ino.0)?);
         let entries = &listing[..];
         let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
         let mut served = false;
@@ -1790,5 +1790,22 @@ impl AsyncFs for MetaFs {
             // per-request "not implemented" warning flooding the console).
             Err(Errno::ENOSYS)
         })
+    }
+
+    fn forget(
+        &self,
+        _context: RequestContext,
+        _inode: INodeNo,
+        _nlookup: u64,
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    fn batch_forget(
+        &self,
+        _context: RequestContext,
+        _nodes: Vec<async_fs::ForgetNode>,
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
     }
 }

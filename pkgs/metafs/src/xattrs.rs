@@ -147,9 +147,6 @@ impl XattrStore {
     }
 
     /// Drop every attribute stored for `ino`.
-    ///
-    /// Used on `forget` so a long-lived mount does not accumulate entries for
-    /// inodes the kernel has released.
     pub fn forget(&self, ino: u64) {
         self.by_inode.remove(&ino);
     }
