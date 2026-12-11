@@ -1323,14 +1323,13 @@ impl AsyncFs for MetaFs {
     fn release(
         &self,
         _context: RequestContext,
-        _ino: INodeNo,
+        ino: INodeNo,
         _fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
         _flush: bool,
     ) -> impl Future<Output = Result<ResponseEmpty>> {
-        // The backing BackingId is intentionally kept alive for the process
-        // lifetime; nothing to release in userspace.
+        self.backings.remove(&ino.0);
         std::future::ready(Ok(ResponseEmpty::new()))
     }
 
