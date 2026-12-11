@@ -1140,6 +1140,7 @@ where
                 Either::Left(_) => {}
                 Either::Right(_) => info!("metafs: request {} interrupted", id.0),
             }
+            cancels.remove(&id.0);
         };
         // A failed send means every executor is gone and the reply will drop.
         if self.pool.send(Command::Task(Box::pin(task))).is_err() {
