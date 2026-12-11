@@ -129,10 +129,6 @@ pub struct MetaFs {
     /// different backing for an inode that already has one, so each inode
     /// keeps a single registration for the process lifetime.
     backings: DashMap<u64, Arc<fuser::BackingId>>,
-    /// Cached, name-sorted directory listings. The cache is invalidated by
-    /// every structural mutation (create, unlink, rename, ...), since the
-    /// source is now writable.
-    listings: DashMap<u64, Arc<Vec<ListingEntry>>>,
     /// The only mutable state: in-memory extended attributes.
     xattrs: XattrStore,
     /// Monotonically increasing source for file handle values.
@@ -252,7 +248,6 @@ impl MetaFs {
             next_ino: AtomicU64::new(2),
             path_inos: DashMap::new(),
             backings: DashMap::new(),
-            listings: DashMap::new(),
             xattrs: XattrStore::new(),
             next_fh: AtomicU64::new(1),
         })
@@ -305,12 +300,12 @@ impl MetaFs {
     /// Used when a rename replaces (unlinks) an existing entry: its overlay
     /// inode and those of its descendants no longer correspond to any path.
     fn drop_subtree(&self, root: &Path) {
-        let victims: Vec<(u64, PathBuf, u64)> = self
+        let victims = self
             .inodes
             .iter()
             .filter(|e| e.value().path.starts_with(root))
-            .map(|e| (*e.key(), e.value().path.clone(), e.value().parent))
-            .collect();
+            .map(|e| (*e.key(), e.value().path.clone(), e.value().parent));
+
         for (ino, path, parent) in victims {
             if let Some(name) = path.file_name()
                 && let Some(map) = self.path_inos.get(&parent)
@@ -455,7 +450,6 @@ impl MetaFs {
         if let Some(node) = self.inodes.get_mut(&attr.ino.0) {
             let _ = node.attr.set(attr);
         }
-        self.listings.remove(&parent.0);
         Ok(attr)
     }
 
@@ -510,11 +504,7 @@ impl MetaFs {
         Some((dir_path, parent_path, parent_ino))
     }
 
-    async fn dir_listing(&self, ino: INodeNo) -> io::Result<Arc<Vec<ListingEntry>>> {
-        if let Some(listing) = self.listings.get(&ino.0) {
-            return Ok(Arc::clone(&listing));
-        }
-
+    async fn dir_listing(&self, ino: INodeNo) -> io::Result<Vec<ListingEntry>> {
         let Some((dir_path, _parent_path, parent_ino)) = self.listing_paths(ino) else {
             return Err(io::Error::new(
                 ErrorKind::NotFound,
@@ -582,13 +572,7 @@ impl MetaFs {
             dir_path.display(),
             entries.len().saturating_sub(2)
         );
-        let listing = Arc::new(entries);
-        if listing.len() > 2 {
-            // Caching from the initrd pass lets the post-switch relabel reuse
-            // the listings instead of reading every directory again.
-            self.listings.insert(ino.0, Arc::clone(&listing));
-        }
-        Ok(listing)
+        Ok(entries)
     }
 
     /// Resolve unknown entry kinds in one bounded chunk.
@@ -981,7 +965,6 @@ impl AsyncFs for MetaFs {
         .await
         {
             Ok(()) => {
-                self.listings.remove(&parent.0);
                 self.forget_path(parent, &name);
                 Ok(ResponseEmpty::new())
             }
@@ -1013,7 +996,6 @@ impl AsyncFs for MetaFs {
         .await
         {
             Ok(()) => {
-                self.listings.remove(&parent.0);
                 self.forget_path(parent, &name);
                 Ok(ResponseEmpty::new())
             }
@@ -1133,8 +1115,6 @@ impl AsyncFs for MetaFs {
                         .or_default()
                         .insert(newname.clone(), ino);
                 }
-                self.listings.remove(&parent.0);
-                self.listings.remove(&newparent.0);
                 Ok(ResponseEmpty::new())
             }
             Err(e) => {
@@ -1407,66 +1387,6 @@ impl AsyncFs for MetaFs {
         Ok(())
     }
 
-    fn readdir_cached(
-        &self,
-        ino: INodeNo,
-        offset: u64,
-        mut builder: DirEntListBuilder<'_>,
-    ) -> Option<Result<()>> {
-        let listing = Arc::clone(&*self.listings.get(&ino.0)?);
-        let entries = &listing[..];
-        let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
-        let mut served = false;
-        while index < entries.len() {
-            let entry = &entries[index];
-            let Some(kind) = entry.kind.get() else {
-                if served {
-                    break;
-                }
-                return None;
-            };
-            served = true;
-            if builder.add(INodeNo(entry.ino), (index + 1) as u64, *kind, &entry.name) {
-                break;
-            }
-            index += 1;
-        }
-        Some(Ok(()))
-    }
-
-    fn readdirplus_cached(
-        &self,
-        ino: INodeNo,
-        offset: u64,
-        mut builder: DirEntPlusListBuilder<'_>,
-    ) -> Option<Result<()>> {
-        let listing = Arc::clone(&*self.listings.get(&ino.0)?);
-        let entries = &listing[..];
-        let mut index = usize::try_from(offset).unwrap_or(usize::MAX);
-        let mut served = false;
-        while index < entries.len() {
-            let entry = &entries[index];
-            let Some(attr) = entry.attr.get() else {
-                if served {
-                    break;
-                }
-                return None;
-            };
-            served = true;
-            if builder.add(
-                INodeNo(entry.ino),
-                (index + 1) as u64,
-                &entry.name,
-                &TTL,
-                attr,
-                Generation(0),
-            ) {
-                break;
-            }
-            index += 1;
-        }
-        Some(Ok(()))
-    }
     fn releasedir(
         &self,
         _context: RequestContext,
@@ -1705,7 +1625,6 @@ impl AsyncFs for MetaFs {
         };
         attr.ino = INodeNo(self.ino_for(parent.0, &name));
         self.remember(attr.ino, path.clone(), parent);
-        self.listings.remove(&parent.0);
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         match reply.open_backing(&file) {
             Ok(backing) => {
