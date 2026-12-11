@@ -55,12 +55,16 @@ use std::time::UNIX_EPOCH;
 use self::async_fs::{
     AsyncFs, DirEntListBuilder, DirEntPlusListBuilder, RequestContext, ResponseAttr,
     ResponseCreate, ResponseData, ResponseEmpty, ResponseEntry, ResponseInit, ResponseIoctl,
-    ResponseOpen, ResponseStatfs, ResponseWrite, ResponseXattr, Result,
+    ResponseOpen, ResponseStatfs, ResponseStatx, ResponseWrite, ResponseXattr, Result,
 };
 use crate::xattrs::{SetError, XattrStore};
 
 /// How long the kernel may cache lookups and attributes.
 pub(crate) const TTL: Duration = Duration::from_secs(1);
+
+/// A path with this name delays its lookup, so a test can interrupt one.
+#[cfg(feature = "slow-lookup")]
+pub const SLOW_LOOKUP_NAME: &str = ".metafs-slow";
 
 /// Entries an attribute chunk resolves before the reply is replayed.
 const LISTING_CHUNK: usize = 16;
@@ -459,20 +463,25 @@ impl MetaFs {
         Ok(attr)
     }
 
-    /// Give a freshly created directory entry the ownership of the FUSE caller.
+    /// Give a freshly created directory entry the ownership the kernel named.
     ///
     /// With `default_permissions` the kernel already checked the caller's access,
     /// but the backing operation is performed by this daemon, which runs as root.
+    ///
     /// Without this, every created entry would be owned by root — un-writable by
     /// any non-root creator such as the Nix build users creating store paths.
     ///
+    /// The kernel passes the owner rather than this reading it off the request:
+    /// on an idmapped mount the caller's ids are withheld and the owner is those
+    /// ids mapped through the mount.
+    ///
     /// `lchown` is used so that a symlink itself (not its target) is affected.
-    async fn chown_to_request(&self, context: RequestContext, path: &Path) -> io::Result<()> {
+    async fn chown_to_owner(&self, owner: fuser::Owner, path: &Path) -> io::Result<()> {
         uring::fchownat(
             self.dir(),
             path,
-            Some(Uid::from_raw(context.user_id())),
-            Some(Gid::from_raw(context.group_id())),
+            Some(Uid::from_raw(owner.uid)),
+            Some(Gid::from_raw(owner.gid)),
             AtFlags::AT_SYMLINK_NOFOLLOW,
         )
         .await
@@ -697,6 +706,11 @@ impl AsyncFs for MetaFs {
         name: OsString,
     ) -> Result<ResponseEntry> {
         self.requests.fetch_add(1, Ordering::Relaxed);
+
+        #[cfg(feature = "slow-lookup")]
+        if name.as_os_str() == OsStr::new(SLOW_LOOKUP_NAME) {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
         let Some(parent_path) = self.underlying_path(parent) else {
             error!(
                 "metafs: lookup {}: no path for parent inode {parent}",
@@ -739,6 +753,17 @@ impl AsyncFs for MetaFs {
             .map_err(Into::into)
     }
 
+    async fn statx(
+        &self,
+        _context: RequestContext,
+        ino: INodeNo,
+        _fh: Option<FileHandle>,
+        _mask: fuser::StatxMask,
+    ) -> Result<ResponseStatx> {
+        let attr = self.build_attr_for(ino).await?;
+        Ok(ResponseStatx::new(TTL, fuser::StatxAttr::from(attr)))
+    }
+
     fn cached_attr(&self, ino: INodeNo) -> Option<FileAttr> {
         self.inodes
             .get(&ino.0)
@@ -766,6 +791,7 @@ impl AsyncFs for MetaFs {
         _chgtime: Option<std::time::SystemTime>,
         _bkuptime: Option<std::time::SystemTime>,
         _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
     ) -> Result<ResponseAttr> {
         let Some(path) = self.underlying_path(ino) else {
             return Err(Errno::ENOENT);
@@ -851,12 +877,13 @@ impl AsyncFs for MetaFs {
 
     async fn mknod(
         &self,
-        context: RequestContext,
+        _context: RequestContext,
         parent: INodeNo,
         name: OsString,
         mode: u32,
         umask: u32,
         rdev: u32,
+        owner: fuser::Owner,
     ) -> Result<ResponseEntry> {
         let Some(parent_path) = self.underlying_path(parent) else {
             return Err(Errno::ENOENT);
@@ -911,7 +938,7 @@ impl AsyncFs for MetaFs {
             }
             return Err(e.into());
         }
-        self.chown_to_request(context, &path).await?;
+        self.chown_to_owner(owner, &path).await?;
         match self.attr_after_create(path, parent, &name).await {
             Ok(attr) => Ok(ResponseEntry::new(TTL, attr, Generation(0))),
             Err(e) => Err(e.into()),
@@ -920,11 +947,12 @@ impl AsyncFs for MetaFs {
 
     async fn mkdir(
         &self,
-        context: RequestContext,
+        _context: RequestContext,
         parent: INodeNo,
         name: OsString,
         mode: u32,
         umask: u32,
+        owner: fuser::Owner,
     ) -> Result<ResponseEntry> {
         let Some(parent_path) = self.underlying_path(parent) else {
             return Err(Errno::ENOENT);
@@ -935,7 +963,7 @@ impl AsyncFs for MetaFs {
         {
             return Err(e.into());
         }
-        self.chown_to_request(context, &path).await?;
+        self.chown_to_owner(owner, &path).await?;
         match self.attr_after_create(path, parent, &name).await {
             Ok(attr) => Ok(ResponseEntry::new(TTL, attr, Generation(0))),
             Err(e) => Err(e.into()),
@@ -1008,10 +1036,11 @@ impl AsyncFs for MetaFs {
 
     async fn symlink(
         &self,
-        context: RequestContext,
+        _context: RequestContext,
         parent: INodeNo,
         link_name: OsString,
         target: PathBuf,
+        owner: fuser::Owner,
     ) -> Result<ResponseEntry> {
         let Some(parent_path) = self.underlying_path(parent) else {
             return Err(Errno::ENOENT);
@@ -1020,7 +1049,7 @@ impl AsyncFs for MetaFs {
         if let Err(e) = uring::symlinkat(&target, self.dir(), &path).await {
             return Err(e.into());
         }
-        self.chown_to_request(context, &path).await?;
+        self.chown_to_owner(owner, &path).await?;
         match self.attr_after_create(path, parent, &link_name).await {
             Ok(attr) => Ok(ResponseEntry::new(TTL, attr, Generation(0))),
             Err(e) => Err(e.into()),
@@ -1035,6 +1064,7 @@ impl AsyncFs for MetaFs {
         newparent: INodeNo,
         newname: OsString,
         _flags: RenameFlags,
+        _owner: Option<fuser::Owner>,
     ) -> Result<ResponseEmpty> {
         let (Some(parent_path), Some(new_parent_path)) = (
             self.underlying_path(parent),
@@ -1168,6 +1198,7 @@ impl AsyncFs for MetaFs {
         _context: RequestContext,
         ino: INodeNo,
         flags: OpenFlags,
+        _kill_suid_gid: bool,
         reply: &fuser::ReplyOpen,
     ) -> Result<ResponseOpen> {
         let Some(path) = self.underlying_path(ino) else {
@@ -1616,12 +1647,14 @@ impl AsyncFs for MetaFs {
 
     async fn create(
         &self,
-        context: RequestContext,
+        _context: RequestContext,
         parent: INodeNo,
         name: OsString,
         mode: u32,
         umask: u32,
         flags: i32,
+        _kill_suid_gid: bool,
+        owner: fuser::Owner,
         reply: &fuser::ReplyCreate,
     ) -> Result<ResponseCreate> {
         let Some(parent_path) = self.underlying_path(parent) else {
@@ -1659,7 +1692,7 @@ impl AsyncFs for MetaFs {
         {
             debug!("metafs: create chmod {}: {e}", path.display());
         }
-        if let Err(e) = self.chown_to_request(context, &path).await {
+        if let Err(e) = self.chown_to_owner(owner, &path).await {
             error!("metafs: create chown {} failed: {e}", path.display());
             return Err(e.into());
         }

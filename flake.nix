@@ -143,6 +143,7 @@
             }) self.packages.${system}.${pname}.passthru.tests;
         in
         (testsFrom "metafs")
+        // (testsFrom "metafs-slow")
         // (testsFrom "sepol2nix")
         // {
           treefmt = treefmtEval.config.build.check self;
@@ -157,6 +158,7 @@
 
           metafs = pkgs.callPackage ./tests/metafs/test.nix {
             inherit (self.nixosModules) senix;
+            metafs = self.packages.${system}.metafs-slow;
           };
 
           metafs-failure = pkgs.callPackage ./tests/metafs-failure/test.nix {

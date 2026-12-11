@@ -7,6 +7,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use dashmap::DashMap;
+use futures::future::{Either, select};
+use log::info;
+use tokio::sync::Notify;
+
 use super::uring::runtime::{Command, RuntimePool};
 use fuser::{
     AccessFlags, BsdFileFlags, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType,
@@ -351,15 +356,15 @@ impl ResponseLseek {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct ResponseXTimes {
-    bkuptime: SystemTime,
-    crtime: SystemTime,
+pub struct ResponseStatx {
+    ttl: Duration,
+    attr: fuser::StatxAttr,
 }
 
-impl ResponseXTimes {
+impl ResponseStatx {
     #[must_use]
-    pub const fn new(bkuptime: SystemTime, crtime: SystemTime) -> Self {
-        Self { bkuptime, crtime }
+    pub const fn new(ttl: Duration, attr: fuser::StatxAttr) -> Self {
+        Self { ttl, attr }
     }
 }
 
@@ -403,14 +408,19 @@ impl ForgetNode {
 /// Standard request context for all filesystem operations
 #[derive(Clone, Copy, Debug)]
 pub struct RequestContext {
-    uid: u32,
-    gid: u32,
+    uid: Option<u32>,
+    gid: Option<u32>,
     pid: u32,
     request_id: fuser::RequestId,
 }
 
 impl RequestContext {
-    const fn new(uid: u32, gid: u32, pid: u32, request_id: fuser::RequestId) -> Self {
+    const fn new(
+        uid: Option<u32>,
+        gid: Option<u32>,
+        pid: u32,
+        request_id: fuser::RequestId,
+    ) -> Self {
         Self {
             uid,
             gid,
@@ -422,14 +432,14 @@ impl RequestContext {
     /// The user making the request, or `None` where the kernel withheld it. See
     /// [`Request::uid`] for when that is
     #[must_use]
-    pub const fn user_id(&self) -> u32 {
+    pub const fn user_id(&self) -> Option<u32> {
         self.uid
     }
 
     /// The group the user belongs to, or `None` where the kernel withheld it. See
     /// [`Request::uid`] for when that is
     #[must_use]
-    pub const fn group_id(&self) -> u32 {
+    pub const fn group_id(&self) -> Option<u32> {
         self.gid
     }
 
@@ -536,6 +546,7 @@ pub trait AsyncFs: Send + Sync {
         chgtime: Option<SystemTime>,
         bkuptime: Option<SystemTime>,
         flags: Option<BsdFileFlags>,
+        kill_suid_gid: bool,
     ) -> impl Future<Output = Result<ResponseAttr>> + Send {
         let _ = (
             context,
@@ -552,6 +563,7 @@ pub trait AsyncFs: Send + Sync {
             chgtime,
             bkuptime,
             flags,
+            kill_suid_gid,
         );
         async { Err(Errno::ENOSYS) }
     }
@@ -573,8 +585,9 @@ pub trait AsyncFs: Send + Sync {
         mode: u32,
         umask: u32,
         rdev: u32,
+        owner: fuser::Owner,
     ) -> impl Future<Output = Result<ResponseEntry>> + Send {
-        let _ = (context, parent, name, mode, umask, rdev);
+        let _ = (context, parent, name, mode, umask, rdev, owner);
         async { Err(Errno::ENOSYS) }
     }
 
@@ -585,8 +598,9 @@ pub trait AsyncFs: Send + Sync {
         name: OsString,
         mode: u32,
         umask: u32,
+        owner: fuser::Owner,
     ) -> impl Future<Output = Result<ResponseEntry>> + Send {
-        let _ = (context, parent, name, mode, umask);
+        let _ = (context, parent, name, mode, umask, owner);
         async { Err(Errno::ENOSYS) }
     }
 
@@ -616,8 +630,9 @@ pub trait AsyncFs: Send + Sync {
         parent: INodeNo,
         link_name: OsString,
         target: PathBuf,
+        owner: fuser::Owner,
     ) -> impl Future<Output = Result<ResponseEntry>> + Send {
-        let _ = (context, parent, link_name, target);
+        let _ = (context, parent, link_name, target, owner);
         async { Err(Errno::EPERM) }
     }
 
@@ -629,8 +644,9 @@ pub trait AsyncFs: Send + Sync {
         newparent: INodeNo,
         newname: OsString,
         flags: RenameFlags,
+        owner: Option<fuser::Owner>,
     ) -> impl Future<Output = Result<ResponseEmpty>> + Send {
-        let _ = (context, parent, name, newparent, newname, flags);
+        let _ = (context, parent, name, newparent, newname, flags, owner);
         async { Err(Errno::ENOSYS) }
     }
 
@@ -667,9 +683,10 @@ pub trait AsyncFs: Send + Sync {
         context: RequestContext,
         ino: INodeNo,
         flags: OpenFlags,
+        kill_suid_gid: bool,
         reply: &fuser::ReplyOpen,
     ) -> impl Future<Output = Result<ResponseOpen>> + Send {
-        let _ = (context, ino, flags, reply);
+        let _ = (context, ino, flags, kill_suid_gid, reply);
         async { Ok(ResponseOpen::new(FileHandle(0), FopenFlags::empty())) }
     }
 
@@ -897,9 +914,21 @@ pub trait AsyncFs: Send + Sync {
         mode: u32,
         umask: u32,
         flags: i32,
+        kill_suid_gid: bool,
+        owner: fuser::Owner,
         reply: &fuser::ReplyCreate,
     ) -> impl Future<Output = Result<ResponseCreate>> + Send {
-        let _ = (context, parent, name, mode, umask, flags, reply);
+        let _ = (
+            context,
+            parent,
+            name,
+            mode,
+            umask,
+            flags,
+            kill_suid_gid,
+            owner,
+            reply,
+        );
         async { Err(Errno::ENOSYS) }
     }
 
@@ -1015,13 +1044,15 @@ pub trait AsyncFs: Send + Sync {
         async { Err(Errno::ENOSYS) }
     }
 
-    /// Query extended times (macOS only).
-    fn getxtimes(
+    /// Query extended attributes for `statx(2)`.
+    fn statx(
         &self,
         context: RequestContext,
         ino: INodeNo,
-    ) -> impl Future<Output = Result<ResponseXTimes>> + Send {
-        let _ = (context, ino);
+        fh: Option<FileHandle>,
+        mask: fuser::StatxMask,
+    ) -> impl Future<Output = Result<ResponseStatx>> + Send {
+        let _ = (context, ino, fh, mask);
         async { Err(Errno::ENOSYS) }
     }
 
@@ -1038,6 +1069,23 @@ pub trait AsyncFs: Send + Sync {
     }
 }
 
+/// Wake handle for a request that an interrupt may abort.
+struct Cancellation {
+    notify: Notify,
+}
+
+impl Cancellation {
+    const fn new() -> Self {
+        Self {
+            notify: Notify::const_new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.notify.notify_one();
+    }
+}
+
 /// Adapter for running an [`AsyncFs`] over a pool of current-thread executors.
 ///
 /// Each executor owns one `io_uring` driver, which is why the driver can be an
@@ -1050,6 +1098,10 @@ where
 {
     inner: Arc<T>,
     pool: RuntimePool,
+    /// Requests currently passed to a handler, by unique id, so an interrupt can
+    /// abort one. A dropped request future drops its reply, which fuser answers
+    /// with `EIO` — one reply, as the interrupt contract requires.
+    cancels: Arc<DashMap<u64, Arc<Cancellation>>>,
 }
 
 impl<T> TokioAdapter<T>
@@ -1063,12 +1115,31 @@ where
     pub fn new(inner: T) -> io::Result<Self> {
         let inner = Arc::new(inner);
         let pool = RuntimePool::new(&inner)?;
-        Ok(Self { inner, pool })
+        Ok(Self {
+            inner,
+            pool,
+            cancels: Arc::new(DashMap::new()),
+        })
     }
 
-    fn spawn_tracked(&self, _id: RequestId, future: impl Future<Output = ()> + Send + 'static) {
+    fn spawn_tracked(&self, id: RequestId, future: impl Future<Output = ()> + Send + 'static) {
+        let cancels = Arc::clone(&self.cancels);
+        let cancel = Arc::new(Cancellation::new());
+        cancels.insert(id.0, Arc::clone(&cancel));
+        let task = async move {
+            let work = future;
+            let notified = cancel.notify.notified();
+            // The work future is polled first, so an answer that is already
+            // ready wins over a cancel that raced it.
+            match select(Box::pin(work), Box::pin(notified)).await {
+                Either::Left(_) => {}
+                Either::Right(_) => info!("metafs: request {} interrupted", id.0),
+            }
+        };
         // A failed send means every executor is gone and the reply will drop.
-        let _ = self.pool.send(Command::Task(Box::pin(future)));
+        if self.pool.send(Command::Task(Box::pin(task))).is_err() {
+            self.cancels.remove(&id.0);
+        }
     }
 }
 
@@ -1096,15 +1167,23 @@ where
         }
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&self) {
         self.pool.destroy();
+    }
+
+    fn interrupt(&self, _req: &Request, unique: RequestId) -> Result<(), Errno> {
+        self.cancels
+            .get(&unique.0)
+            .map_or(Err(Errno::EAGAIN), |cancel| {
+                cancel.cancel();
+                Ok(())
+            })
     }
 
     // `fuser::ForgetOne` is private, so the trait's default `batch_forget`
     // (which forwards node by node to `forget`) is used.
     fn forget(&self, req: &Request, ino: INodeNo, nlookup: u64) {
-        let _ = self
-            .inner
+        self.inner
             .forget(req.into(), ino, nlookup)
             .now_or_never()
             .expect("forget future is ready");
@@ -1166,6 +1245,7 @@ where
         chgtime: Option<SystemTime>,
         bkuptime: Option<SystemTime>,
         flags: Option<BsdFileFlags>,
+        kill_suid_gid: bool,
         reply: fuser::ReplyAttr,
     ) {
         let context: RequestContext = req.into();
@@ -1187,6 +1267,7 @@ where
                     chgtime,
                     bkuptime,
                     flags,
+                    kill_suid_gid,
                 )
                 .await
             {
@@ -1215,13 +1296,17 @@ where
         mode: u32,
         umask: u32,
         rdev: u32,
+        owner: fuser::Owner,
         reply: fuser::ReplyEntry,
     ) {
         let context: RequestContext = req.into();
         let inner = self.inner.clone();
         let name = name.to_os_string();
         self.spawn_tracked(req.unique(), async move {
-            match inner.mknod(context, parent, name, mode, umask, rdev).await {
+            match inner
+                .mknod(context, parent, name, mode, umask, rdev, owner)
+                .await
+            {
                 Ok(response) => reply.entry(&response.ttl, &response.attr, response.generation),
                 Err(e) => reply.error(e),
             }
@@ -1235,13 +1320,14 @@ where
         name: &OsStr,
         mode: u32,
         umask: u32,
+        owner: fuser::Owner,
         reply: fuser::ReplyEntry,
     ) {
         let context: RequestContext = req.into();
         let inner = self.inner.clone();
         let name = name.to_os_string();
         self.spawn_tracked(req.unique(), async move {
-            match inner.mkdir(context, parent, name, mode, umask).await {
+            match inner.mkdir(context, parent, name, mode, umask, owner).await {
                 Ok(response) => reply.entry(&response.ttl, &response.attr, response.generation),
                 Err(e) => reply.error(e),
             }
@@ -1278,6 +1364,7 @@ where
         parent: INodeNo,
         link_name: &OsStr,
         target: &std::path::Path,
+        owner: fuser::Owner,
         reply: fuser::ReplyEntry,
     ) {
         let context: RequestContext = req.into();
@@ -1285,7 +1372,10 @@ where
         let link_name = link_name.to_os_string();
         let target = target.to_path_buf();
         self.spawn_tracked(req.unique(), async move {
-            match inner.symlink(context, parent, link_name, target).await {
+            match inner
+                .symlink(context, parent, link_name, target, owner)
+                .await
+            {
                 Ok(response) => reply.entry(&response.ttl, &response.attr, response.generation),
                 Err(e) => reply.error(e),
             }
@@ -1300,6 +1390,7 @@ where
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        owner: Option<fuser::Owner>,
         reply: fuser::ReplyEmpty,
     ) {
         let context: RequestContext = req.into();
@@ -1308,7 +1399,7 @@ where
         let newname = newname.to_os_string();
         self.spawn_tracked(req.unique(), async move {
             match inner
-                .rename(context, parent, name, newparent, newname, flags)
+                .rename(context, parent, name, newparent, newname, flags, owner)
                 .await
             {
                 Ok(_) => reply.ok(),
@@ -1362,11 +1453,18 @@ where
         });
     }
 
-    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
+    fn open(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        kill_suid_gid: bool,
+        reply: fuser::ReplyOpen,
+    ) {
         let context: RequestContext = req.into();
         let inner = self.inner.clone();
         self.spawn_tracked(req.unique(), async move {
-            match inner.open(context, ino, flags, &reply).await {
+            match inner.open(context, ino, flags, kill_suid_gid, &reply).await {
                 Ok(response) => match &response.backing {
                     Some(backing) => {
                         reply.opened_passthrough(response.fh, response.flags, backing);
@@ -1475,8 +1573,8 @@ where
         reply.ok();
     }
 
-    fn opendir(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
-        let context: RequestContext = _req.into();
+    fn opendir(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: fuser::ReplyOpen) {
+        let context: RequestContext = req.into();
         match self
             .inner
             .opendir(context, ino, flags)
@@ -1678,6 +1776,8 @@ where
         mode: u32,
         umask: u32,
         flags: i32,
+        kill_suid_gid: bool,
+        owner: fuser::Owner,
         reply: fuser::ReplyCreate,
     ) {
         let context: RequestContext = req.into();
@@ -1685,7 +1785,17 @@ where
         let name = name.to_os_string();
         self.spawn_tracked(req.unique(), async move {
             match inner
-                .create(context, parent, name, mode, umask, flags, &reply)
+                .create(
+                    context,
+                    parent,
+                    name,
+                    mode,
+                    umask,
+                    flags,
+                    kill_suid_gid,
+                    owner,
+                    &reply,
+                )
                 .await
             {
                 Ok(response) => match &response.backing {
@@ -1897,13 +2007,20 @@ where
         });
     }
 
-    #[cfg(target_os = "macos")]
-    fn getxtimes(&self, req: &Request, ino: INodeNo, reply: fuser::ReplyXTimes) {
+    fn statx(
+        &self,
+        req: &Request,
+        ino: INodeNo,
+        fh: Option<FileHandle>,
+        _flags: u32,
+        mask: fuser::StatxMask,
+        reply: fuser::ReplyStatx,
+    ) {
         let context: RequestContext = req.into();
         let inner = self.inner.clone();
         self.spawn_tracked(req.unique(), async move {
-            match inner.getxtimes(context, ino).await {
-                Ok(response) => reply.xtimes(response.bkuptime, response.crtime),
+            match inner.statx(context, ino, fh, mask).await {
+                Ok(response) => reply.statx(&response.ttl, &response.attr),
                 Err(e) => reply.error(e),
             }
         });

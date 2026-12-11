@@ -11,16 +11,17 @@
     clippy::cast_possible_truncation
 )]
 
-use std::ffi::{CString, c_void};
+use std::ffi::{CString, OsString, c_void};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use fuser::{Config, MountOption};
+use fuser::{Config, Errno, INodeNo, MountOption};
 use metafs::fs::MetaFs;
-use metafs::fs::async_fs::TokioAdapter;
+use metafs::fs::async_fs::{AsyncFs, RequestContext, ResponseEntry, Result, TokioAdapter};
 use tempfile::TempDir;
 
 // EROFS errno value on Linux.
@@ -462,4 +463,69 @@ fn non_utf8_file_names_pass_through() {
         .map(|e| e.unwrap().file_name().into())
         .collect();
     assert!(names.iter().any(|n| n == &weird));
+}
+
+const extern "C" fn ignore_sigint(_: libc::c_int) {}
+
+/// A filesystem whose lookups take long enough to be interrupted.
+struct SlowFs;
+
+impl AsyncFs for SlowFs {
+    async fn lookup(
+        &self,
+        _context: RequestContext,
+        _parent: INodeNo,
+        _name: OsString,
+    ) -> Result<ResponseEntry> {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        Err(Errno::ENOENT)
+    }
+}
+
+#[test]
+fn interrupt_aborts_a_slow_request() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse unavailable");
+        return;
+    }
+
+    let mountpoint = TempDir::new().unwrap();
+    let mut config = Config::default();
+    config.n_threads = Some(4);
+    let _session = fuser::spawn_mount(
+        TokioAdapter::new(SlowFs).unwrap(),
+        mountpoint.path(),
+        &config,
+    )
+    .unwrap();
+
+    let path = cpath(&mountpoint.path().join("slow"));
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        // No SA_RESTART: the signal must make `stat` return `EINTR`.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = ignore_sigint as *const () as usize;
+        unsafe {
+            libc::sigaction(
+                libc::SIGINT,
+                std::ptr::from_ref(&action),
+                std::ptr::null_mut(),
+            );
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let ret = unsafe { libc::stat(path.as_ptr(), &raw mut st) };
+        let err = io::Error::last_os_error().raw_os_error();
+        // The aborted request is answered `EIO` by the dropped reply, or the
+        // syscall itself reports the interruption.
+        let interrupted = ret == -1 && matches!(err, Some(libc::EIO | libc::EINTR));
+        unsafe { libc::_exit(i32::from(!interrupted)) };
+    }
+
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    assert!(libc::WIFEXITED(status));
+    assert_eq!(libc::WEXITSTATUS(status), 0);
 }

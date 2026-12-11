@@ -42,6 +42,7 @@
 
 
 - Switch-root survival: the backing root directory fd is opened before mounting and the daemon `fchdir`s into it, so all backing paths resolve relative to that fd, never through the (soon stale) process root. The intended lifecycle follows systemd's ROOT_STORAGE_DAEMONS pattern: a paired "shadow" unit that never starts, plus `SurviveFinalKillSignal`/`RefuseManualStop`/`IgnoreOnIsolate`, stops PID1 from killing the daemon during switch-root/shutdown. `main.rs` logs and reports panics to `/dev/kmsg` (console-visible after journald stops).
+- Requests run as tasks on a runtime pool. `Filesystem::interrupt` cancels the task through a per-request token and the dropped reply answers `EIO`; a path named `.metafs-slow` delays its lookup five seconds so the VM test can interrupt one (feature `slow-lookup`, only in the `metafs-slow` test package).
 - SELinux label routing: FUSE is not in the refpolicy's `fs_use` table, so without intervention `setxattr("security.selinux")` would short-circuit (`EOPNOTSUPP`) before reaching the daemon. SENix declares `fs_use_xattr fuse gen_context(system_u:object_r:fs_t,s0)` (in the `senix_store` base module) and mounts with `--seclabel` (sets `SBLABEL_MNT`), routing label ops into the in-memory store. **Never drop this declaration.**
 - Installed also as `mount.fuse.metafs` so `mount -t fuse.metafs …` works from fstab/mount(8).
 

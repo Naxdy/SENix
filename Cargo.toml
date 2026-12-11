@@ -15,11 +15,11 @@ cognitive_complexity = { level = "allow", priority = 0 }
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
-fuser = "0.18"
+fuser = { git = "https://github.com/cberner/fuser", rev = "0901b294811eb76529e3fff16570c1bdf4efa489" }
 libc = "0.2"
 log = "0.4"
 mimalloc = { version = "0.1.52", features = ["override"] }
-nix = { version = "0.31", features = [
+nix = { version = "0.32", features = [
   "dir",
   "fs",
   "feature",
@@ -27,5 +27,6 @@ nix = { version = "0.31", features = [
   "sched",
   "socket",
   "term",
+  "user",
 ] }
 regex = "1"

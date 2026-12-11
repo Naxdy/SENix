@@ -14,8 +14,7 @@ use std::future::Future;
 use std::io;
 use std::num::NonZero;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use fuser::Errno;
@@ -55,7 +54,7 @@ impl Runtime {
     /// # Panics
     /// Panics if the ring descriptor cannot be registered with the reactor.
     pub fn new() -> io::Result<Self> {
-        Self::build(false)
+        Self::build(true)
     }
 
     /// Like [`new`](Self::new), with the time driver enabled for the tests.
@@ -120,7 +119,7 @@ struct Worker {
 }
 
 pub(crate) struct RuntimePool {
-    workers: Vec<Worker>,
+    workers: Mutex<Vec<Worker>>,
     sender: async_channel::Sender<Command>,
 }
 
@@ -158,7 +157,7 @@ impl RuntimePool {
         }
 
         Ok(Self {
-            workers,
+            workers: Mutex::new(workers),
             sender: work,
         })
     }
@@ -180,15 +179,20 @@ impl RuntimePool {
     /// # Errors
     /// Fails if any worker cannot be reached or rejects the init.
     pub fn init(&self, context: RequestContext) -> io::Result<ResponseInit> {
-        let mut waits = Vec::with_capacity(self.workers.len());
-        for worker in &self.workers {
-            let (reply, wait) = oneshot::channel();
-            worker
-                .control
-                .send(Control::Init(context, reply))
-                .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
-            waits.push(wait);
-        }
+        let waits = {
+            let workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut waits = Vec::with_capacity(workers.len());
+            for worker in workers.iter() {
+                let (reply, wait) = oneshot::channel();
+                worker
+                    .control
+                    .send(Control::Init(context, reply))
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+                waits.push(wait);
+            }
+            drop(workers);
+            waits
+        };
 
         let mut response = None;
         let mut error = None;
@@ -209,9 +213,10 @@ impl RuntimePool {
     }
 
     /// Abort the in-flight requests of every worker and stop them.
-    pub fn destroy(&mut self) {
-        let mut waits = Vec::with_capacity(self.workers.len());
-        for worker in &self.workers {
+    pub fn destroy(&self) {
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waits = Vec::with_capacity(workers.len());
+        for worker in workers.iter() {
             let (reply, wait) = oneshot::channel();
             if worker.control.send(Control::Destroy(reply)).is_ok() {
                 waits.push(wait);
@@ -220,7 +225,7 @@ impl RuntimePool {
         for wait in waits {
             let _ = wait.blocking_recv();
         }
-        for worker in self.workers.drain(..) {
+        for worker in workers.drain(..) {
             let _ = worker.thread.join();
         }
     }
@@ -228,7 +233,12 @@ impl RuntimePool {
 
 impl Drop for RuntimePool {
     fn drop(&mut self) {
-        if !self.workers.is_empty() {
+        if !self
+            .workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+        {
             self.destroy();
         }
     }

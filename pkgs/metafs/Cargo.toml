@@ -6,6 +6,11 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Delay the lookup of `.metafs-slow`, so the VM test can interrupt one. Off
+# in release builds, where the name would be surprising.
+slow-lookup = []
+
 [dependencies]
 clap.workspace = true
 dashmap.workspace = true

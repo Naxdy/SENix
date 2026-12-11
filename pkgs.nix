@@ -36,6 +36,17 @@ let
         ./pkgs/sepol2nix/tests
       ];
     };
+
+    # `fuser` is pinned to a git master revision for `FUSE_INTERRUPT`, so cargo
+    # cannot fetch it inside the sandbox; crane needs the checkout hash.
+    outputHashes = {
+      "git+https://github.com/cberner/fuser?rev=0901b294811eb76529e3fff16570c1bdf4efa489#0901b294811eb76529e3fff16570c1bdf4efa489" =
+        "sha256-+RwAjVIVs2SkVvKvnpfMpxD18rcnGy1O8Cl50mz9cq8=";
+    };
+
+    env = {
+      RUSTFLAGS = "-Dwarnings";
+    };
   };
 
   cargoArtifacts = craneLib.buildDepsOnly craneArgs;
@@ -63,13 +74,11 @@ let
         };
       }
     );
-in
-{
-  metafs =
+  metafsArgs =
     let
       cargoToml = fromTOML (builtins.readFile ./pkgs/metafs/Cargo.toml);
     in
-    mkSenixPackage {
+    {
       pname = "metafs";
       meta.mainProgram = "metafs";
 
@@ -81,6 +90,16 @@ in
         ln -s "$out/bin/${cargoToml.package.name}" "$out/bin/mount.fuse.${cargoToml.package.name}"
       '';
     };
+
+in
+{
+  metafs = mkSenixPackage metafsArgs;
+
+  # The VM test interrupts the deliberately slow lookup that only the feature
+  # compiles in; the release package does not carry it.
+  metafs-slow = mkSenixPackage (
+    metafsArgs // { cargoExtraArgs = "-p metafs --features slow-lookup"; }
+  );
 
   sepol2nix = mkSenixPackage {
     pname = "sepol2nix";

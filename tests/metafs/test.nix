@@ -54,7 +54,7 @@ testers.runNixOSTest {
           machine.succeed(f"printf 'nested' > {src}/sub/nested.txt")
           machine.succeed(f"ln -s hello.txt {src}/link")
           machine.succeed(f"head -c 1048576 /dev/urandom > {src}/big.bin")
-          daemon = int(machine.succeed(f"metafs -f {src} {mnt} >/tmp/metafs.log 2>&1 & echo $!"))
+          daemon = int(machine.succeed(f"metafs -f -v {src} {mnt} >/tmp/metafs.log 2>&1 & echo $!"))
           machine.wait_until_succeeds(
               f"grep -q {mnt} /proc/self/mounts",
               timeout=dt.timedelta(seconds=30),
@@ -163,6 +163,22 @@ testers.runNixOSTest {
           # The recreated object is a different file: it must not carry the
           # previous label.
           machine.fail(f"getfattr -n security.selinux {recreated}")
+
+      with subtest("interrupted requests are aborted"):
+          # A lookup of this path sleeps in the daemon, so SIGTERM reaches it
+          # as FUSE_INTERRUPT. The aborted request must reply and stop its task
+          # rather than sleeping on for the full five seconds.
+          slow = f"{src}/.metafs-slow"
+          machine.succeed(f"printf slow > {slow}")
+          machine.succeed("dmesg -C")
+          pid = int(machine.succeed(f"cat {mnt}/.metafs-slow >/dev/null 2>&1 & echo $!"))
+          machine.wait_until_succeeds("dmesg | grep -q 'LOOKUP name'", timeout=5)
+          machine.succeed(f"kill -TERM {pid} || true")
+          machine.wait_until_succeeds(
+              "dmesg | grep -q 'metafs: request .* interrupted'",
+              timeout=dt.timedelta(seconds=2),
+          )
+          machine.succeed(f"rm {slow}")
 
       with subtest("cleanup: explicit unmount ends the overlay"):
           # Killing the daemon alone only aborts the FUSE connection and leaves
